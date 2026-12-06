@@ -133,6 +133,7 @@ impl AppConfig {
     }
 
     /// Check whether the window's title bar / top region overlaps the active virtual desktop bounds.
+    #[cfg_attr(not(windows), allow(dead_code))]
     #[allow(clippy::too_many_arguments)]
     pub fn is_rect_visible_in_virtual_screen(
         x: i32,
