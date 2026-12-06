@@ -5,6 +5,14 @@ All notable changes to **SvagView** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.2] - 2026-12-06
+
+### Added
+- **Persistent Window State, Size & Position**: SvagView now remembers whether it was maximized or windowed across restarts, restoring exact windowed size and position (including when un-maximizing back to windowed mode) with off-screen/disconnected-monitor validation and legacy settings compatibility.
+
+### Changed
+- Updated installer metadata, UI version footer, documentation, and GitHub Release workflow for `v0.1.2`.
+
 ## [0.1.1] - 2026-11-25
 
 ### Fixed

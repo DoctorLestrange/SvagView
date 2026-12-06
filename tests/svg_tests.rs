@@ -405,23 +405,72 @@ fn test_app_config_persistence_and_defaults() {
     assert_eq!(default_cfg.bg_mode, 1);
     assert_eq!(default_cfg.export_scale_preset, 1);
     assert_eq!(default_cfg.export_bg_mode, 0);
+    assert!(!default_cfg.window_maximized);
+    assert_eq!(default_cfg.window_x, None);
+    assert_eq!(default_cfg.window_y, None);
+    assert_eq!(default_cfg.window_width, None);
+    assert_eq!(default_cfg.window_height, None);
 
     // Test JSON serialization & deserialization round-trip
     let json = serde_json::to_string(&default_cfg).expect("serialize config");
     let deserialized: AppConfig = serde_json::from_str(&json).expect("deserialize config");
     assert_eq!(default_cfg, deserialized);
 
-    // Test modified config round-trip
+    // Test backward compatibility with v0.1.0/v0.1.1 settings.json lacking window fields
+    let legacy_json = r#"{
+        "is_light_mode": false,
+        "bg_mode": 2,
+        "export_scale_preset": 4,
+        "export_bg_mode": 1
+    }"#;
+    let legacy_cfg: AppConfig = serde_json::from_str(legacy_json).expect("deserialize legacy");
+    assert!(!legacy_cfg.is_light_mode);
+    assert_eq!(legacy_cfg.bg_mode, 2);
+    assert!(!legacy_cfg.window_maximized);
+    assert_eq!(legacy_cfg.window_width, None);
+
+    // Test modified config round-trip with window geometry
     let custom_cfg = AppConfig {
         is_light_mode: false,
         bg_mode: 3,
         export_scale_preset: 4,
         export_bg_mode: 2,
+        window_maximized: true,
+        window_x: Some(160),
+        window_y: Some(90),
+        window_width: Some(1400),
+        window_height: Some(860),
     };
     let json_custom = serde_json::to_string_pretty(&custom_cfg).expect("serialize custom config");
     let deserialized_custom: AppConfig =
         serde_json::from_str(&json_custom).expect("deserialize custom config");
     assert_eq!(custom_cfg, deserialized_custom);
+
+    // Test window geometry sanitization and multi-monitor visibility checks
+    let mut geom_cfg = AppConfig::default();
+    geom_cfg.update_normal_window_geometry(-32000, -32000, 0, 0);
+    assert_eq!(geom_cfg.window_x, None);
+    assert_eq!(geom_cfg.window_y, None);
+    assert_eq!(geom_cfg.window_width, None);
+    assert_eq!(geom_cfg.window_height, None);
+
+    geom_cfg.update_normal_window_geometry(220, 140, 1280, 820);
+    assert_eq!(geom_cfg.window_x, Some(220));
+    assert_eq!(geom_cfg.window_y, Some(140));
+    assert_eq!(geom_cfg.window_width, Some(1280));
+    assert_eq!(geom_cfg.window_height, Some(820));
+
+    assert!(AppConfig::is_rect_visible_in_virtual_screen(
+        100, 100, 1280, 820, 0, 0, 1920, 1080
+    ));
+    // Secondary monitor on left (-1920..0) should still be accepted
+    assert!(AppConfig::is_rect_visible_in_virtual_screen(
+        -1600, 120, 1280, 820, -1920, 0, 3840, 1080
+    ));
+    // Disconnected secondary monitor should be rejected
+    assert!(!AppConfig::is_rect_visible_in_virtual_screen(
+        -1600, 120, 1280, 820, 0, 0, 1920, 1080
+    ));
 
     // Test corrupted JSON gracefully falls back in deserialization
     let corrupt_json = "{ \"is_light_mode\": \"invalid_bool\", }";

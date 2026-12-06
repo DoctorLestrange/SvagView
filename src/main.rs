@@ -19,6 +19,21 @@ slint::include_modules!();
 
 type DragAnchor = Option<(f32, f32, f32, f32)>;
 
+/// Capture current window maximized state and, when in normal windowed mode,
+/// update the stored window position and size in memory.
+fn capture_window_state(win: &MainWindow, cfg: &mut AppConfig) {
+    let w = win.window();
+    let is_max = w.is_maximized();
+    let is_min = w.is_minimized();
+    let is_full = w.is_fullscreen();
+    cfg.window_maximized = is_max;
+    if !is_max && !is_min && !is_full {
+        let pos = w.position();
+        let size = w.size();
+        cfg.update_normal_window_geometry(pos.x, pos.y, size.width, size.height);
+    }
+}
+
 fn main() -> Result<(), slint::PlatformError> {
     let window = MainWindow::new()?;
 
@@ -56,6 +71,20 @@ fn main() -> Result<(), slint::PlatformError> {
         3 => BackgroundStyle::Custom,
         _ => BackgroundStyle::White,
     };
+
+    // Restore persisted windowed size/position before maximized state so OS restore-down
+    // returns to the last normal windowed geometry rather than fullscreen/maximized bounds.
+    if let Some((w, h)) = initial_cfg.restored_window_size() {
+        window.window().set_size(slint::PhysicalSize::new(w, h));
+    }
+    if let Some((x, y)) = initial_cfg.restored_window_position() {
+        window
+            .window()
+            .set_position(slint::PhysicalPosition::new(x, y));
+    }
+    if initial_cfg.window_maximized {
+        window.window().set_maximized(true);
+    }
 
     // Static embedded banner and icon assets
     const BANNER_BYTES: &[u8] = include_bytes!("../resources/SvagView_Logo_Banner_with_Text.png");
@@ -422,6 +451,7 @@ fn main() -> Result<(), slint::PlatformError> {
             {
                 let mut cfg = config.borrow_mut();
                 cfg.export_scale_preset = preset as u8;
+                capture_window_state(&win, &mut cfg);
                 let _ = cfg.save();
             }
             let eng = engine.borrow();
@@ -523,6 +553,7 @@ fn main() -> Result<(), slint::PlatformError> {
 
     // Export PNG action
     {
+        let window_weak = window.as_weak();
         let engine = Rc::clone(&engine);
         let state = Rc::clone(&state);
         let config = Rc::clone(&config);
@@ -532,6 +563,9 @@ fn main() -> Result<(), slint::PlatformError> {
                 let mut cfg = config.borrow_mut();
                 cfg.export_scale_preset = scale_preset as u8;
                 cfg.export_bg_mode = bg_mode as u8;
+                if let Some(win) = window_weak.upgrade() {
+                    capture_window_state(&win, &mut cfg);
+                }
                 let _ = cfg.save();
             }
 
@@ -653,6 +687,7 @@ fn main() -> Result<(), slint::PlatformError> {
             {
                 let mut cfg = config.borrow_mut();
                 cfg.bg_mode = mode as u8;
+                capture_window_state(&win, &mut cfg);
                 let _ = cfg.save();
             }
 
@@ -684,6 +719,7 @@ fn main() -> Result<(), slint::PlatformError> {
             {
                 let mut cfg = config.borrow_mut();
                 cfg.bg_mode = next_mode.1 as u8;
+                capture_window_state(&win, &mut cfg);
                 let _ = cfg.save();
             }
 
@@ -707,6 +743,7 @@ fn main() -> Result<(), slint::PlatformError> {
             {
                 let mut cfg = config.borrow_mut();
                 cfg.is_light_mode = new_mode;
+                capture_window_state(&win, &mut cfg);
                 let _ = cfg.save();
             }
 
@@ -922,10 +959,12 @@ fn main() -> Result<(), slint::PlatformError> {
     {
         let update_view = update_view.clone();
         let window_weak = window.as_weak();
+        let config = Rc::clone(&config);
         window.on_canvas_resized(move || {
             let Some(win) = window_weak.upgrade() else {
                 return;
             };
+            capture_window_state(&win, &mut config.borrow_mut());
             if win.get_has_document() {
                 update_view();
             } else {
@@ -1070,6 +1109,37 @@ fn main() -> Result<(), slint::PlatformError> {
                     }
                 }
             }
+        });
+    }
+
+    // Track windowed geometry moves/resizes in memory so maximizing right before closing
+    // preserves the last normal (non-maximized) position and size cleanly.
+    let geometry_tracker_timer = slint::Timer::default();
+    {
+        let window_weak = window.as_weak();
+        let config = Rc::clone(&config);
+        geometry_tracker_timer.start(
+            slint::TimerMode::Repeated,
+            std::time::Duration::from_millis(250),
+            move || {
+                if let Some(win) = window_weak.upgrade() {
+                    capture_window_state(&win, &mut config.borrow_mut());
+                }
+            },
+        );
+    }
+
+    // Persist window state, size, and position on window close
+    {
+        let window_weak = window.as_weak();
+        let config = Rc::clone(&config);
+        window.window().on_close_requested(move || {
+            if let Some(win) = window_weak.upgrade() {
+                let mut cfg = config.borrow_mut();
+                capture_window_state(&win, &mut cfg);
+                let _ = cfg.save();
+            }
+            slint::CloseRequestResponse::HideWindow
         });
     }
 
