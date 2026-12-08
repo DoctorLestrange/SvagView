@@ -1,8 +1,8 @@
 ; Inno Setup Script for SvagView
 #define MyAppName "SvagView"
-#define MyAppVersion "0.1.2"
+#define MyAppVersion "0.1.3"
 #define MyAppPublisher "SvagView Contributors"
-#define MyAppURL "https://github.com/vaibhav-upadhyay/SvagView"
+#define MyAppURL "https://github.com/DoctorLestrange/SvagView"
 #define MyAppExeName "svagview.exe"
 
 [Setup]
@@ -19,7 +19,7 @@ DefaultGroupName={#MyAppName}
 AllowNoIcons=yes
 SourceDir=..
 OutputDir=dist
-OutputBaseFilename=svagview-v0.1.2-windows-setup
+OutputBaseFilename=svagview-v0.1.3-windows-setup
 SetupIconFile=resources\SvagView_Logo_Icon.ico
 Compression=lzma2/ultra64
 SolidCompression=yes

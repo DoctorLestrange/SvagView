@@ -5,6 +5,25 @@ All notable changes to **SvagView** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.3] - 2026-12-09
+
+### Performance
+- **Faster Cold Launch**: Moved `fontdb` system font scanning onto a background thread overlapped with window startup, parallelized editor detection and initial welcome banner downscaling, eliminated duplicate resize banner work, and cached the Win32 `HWND` for geometry tracking.
+- **Zero-Flash Maximized Launch**: Restored Windows maximized launches via `SW_SHOWMAXIMIZED` on the first rendered frame so no brief phantom windowed frame appears before maximizing.
+
+### Fixed
+- **Visible Toast Notifications**: Fixed UI nesting where the toast overlay sat inside the Export PNG dialog container, making toast feedback invisible whenever the Export dialog was closed.
+- **Modal Shortcuts & Overflow**: Prevented background shortcuts from firing while dialogs are open, prevented stacking multiple dialogs, gated document-only modal shortcuts (`I`, `Ctrl+E`/`Ctrl+S`) on loaded documents, and added ellipsis overflow handling to `viewBox` text in the Info panel.
+- **Safe SVG `viewBox` Parsing**: Replaced unsafe `to_lowercase()` byte slicing in `extract_view_box` with BOM/comment/attribute-boundary-aware ASCII scanning to eliminate potential UTF-8 panics and substring false matches.
+- **Relative Path & Case Navigation**: Normalized paths and empty parent directories in `AppState` so bare relative filenames and mixed Windows path casing preserve folder navigation and counters.
+- **Windows VS Code Launching**: Excluded extensionless POSIX wrapper scripts from Windows `PATH` lookups, prioritized `Code.exe` over `code.cmd`, verified target files exist before launching, and hid console windows (`CREATE_NO_WINDOW`) for `.cmd`/`.bat` editor wrappers.
+- **Settings, CLI & Drag-and-Drop Hardening**: Sanitized loaded preferences (`bg_mode`, `export_scale_preset`, `export_bg_mode`), added `--version`/`--help` flags, surfaced error toasts for missing CLI files and unsupported dropped files, and standardized repository URLs to `DoctorLestrange/SvagView`.
+
+### Changed
+- Deduplicated premultiplied-to-straight RGBA conversion, cursor-anchored zoom logic, and window state persistence helpers across modules.
+- Expanded `tests/svg_tests.rs` to 18 automated tests covering startup helpers, `viewBox` edge cases, relative path navigation, config sanitization, and RGBA conversion.
+- Updated `Cargo.toml`, `Cargo.lock`, Inno Setup metadata, UI version binding (`env!("CARGO_PKG_VERSION")`), documentation, issue template, and GitHub Release workflow for `v0.1.3`.
+
 ## [0.1.2] - 2026-12-06
 
 ### Added

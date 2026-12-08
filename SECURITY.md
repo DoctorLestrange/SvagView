@@ -11,7 +11,7 @@
 If you discover a security vulnerability within SvagView, please report it responsibly:
 
 1. **Do not** report security vulnerabilities through public GitHub issues.
-2. Please open a [GitHub Security Advisory](https://github.com/vaibhav-upadhyay/SvagView/security/advisories/new) or contact the maintainers privately.
+2. Please open a [GitHub Security Advisory](https://github.com/DoctorLestrange/SvagView/security/advisories/new) or contact the maintainers privately.
 3. Provide details regarding:
    - The nature of the vulnerability.
    - Steps to reproduce or proof-of-concept SVG file.

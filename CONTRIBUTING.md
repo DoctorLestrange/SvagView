@@ -18,7 +18,7 @@ Please be respectful, constructive, and welcoming in all interactions across iss
 ### Building the Project
 ```bash
 # Clone the repository
-git clone https://github.com/vaibhav-upadhyay/SvagView.git
+git clone https://github.com/DoctorLestrange/SvagView.git
 cd SvagView
 
 # Run debug build
