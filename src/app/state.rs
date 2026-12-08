@@ -32,10 +32,31 @@ impl Default for AppState {
     }
 }
 
+fn normalize_app_path(path: PathBuf) -> PathBuf {
+    std::path::absolute(&path).unwrap_or(path)
+}
+
+fn paths_equal(a: &Path, b: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        a == b
+    }
+}
+
 impl AppState {
     pub fn set_current_file(&mut self, path: PathBuf) {
+        let path = normalize_app_path(path);
         if let Some(parent) = path.parent() {
-            self.refresh_folder(parent, Some(&path));
+            let dir = if parent.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                parent
+            };
+            self.refresh_folder(dir, Some(&path));
         } else {
             self.folder_files = vec![path.clone()];
             self.current_index = 0;
@@ -45,6 +66,11 @@ impl AppState {
     }
 
     pub fn refresh_folder(&mut self, dir: &Path, target: Option<&Path>) {
+        let dir = if dir.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            dir
+        };
         let mut svg_files = Vec::new();
         if let Ok(entries) = std::fs::read_dir(dir) {
             for entry in entries.flatten() {
@@ -53,7 +79,7 @@ impl AppState {
                     if let Some(ext) = p.extension().and_then(|e| e.to_str()) {
                         let ext_lower = ext.to_lowercase();
                         if ext_lower == "svg" || ext_lower == "svgz" {
-                            svg_files.push(p);
+                            svg_files.push(normalize_app_path(p));
                         }
                     }
                 }
@@ -68,7 +94,11 @@ impl AppState {
         });
 
         if let Some(t) = target {
-            self.current_index = svg_files.iter().position(|p| p == t).unwrap_or(0);
+            let t_norm = normalize_app_path(t.to_path_buf());
+            self.current_index = svg_files
+                .iter()
+                .position(|p| paths_equal(p, &t_norm))
+                .unwrap_or(0);
         } else if self.current_index >= svg_files.len() {
             self.current_index = 0;
         }

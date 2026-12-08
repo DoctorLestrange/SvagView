@@ -91,11 +91,25 @@ pub fn get_config_path() -> Option<PathBuf> {
 }
 
 impl AppConfig {
+    /// Clamp and normalize preference fields loaded from disk or user edits.
+    pub fn sanitize(&mut self) {
+        if self.bg_mode > 3 {
+            self.bg_mode = 1;
+        }
+        if !matches!(self.export_scale_preset, 1 | 2 | 4 | 8) {
+            self.export_scale_preset = 1;
+        }
+        if self.export_bg_mode > 2 {
+            self.export_bg_mode = 0;
+        }
+    }
+
     pub fn load() -> Self {
         if let Some(path) = get_config_path() {
             if path.is_file() {
                 if let Ok(data) = std::fs::read_to_string(&path) {
-                    if let Ok(cfg) = serde_json::from_str::<AppConfig>(&data) {
+                    if let Ok(mut cfg) = serde_json::from_str::<AppConfig>(&data) {
+                        cfg.sanitize();
                         return cfg;
                     }
                 }

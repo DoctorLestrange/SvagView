@@ -160,7 +160,7 @@ fn compute_filter_weights(src_len: u32, dst_len: u32, scale: f32) -> Vec<(Vec<us
 }
 
 /// Convert a premultiplied tiny-skia Pixmap into a straight-alpha RGBA byte buffer.
-fn pixmap_to_straight_rgba(pixmap: &resvg::tiny_skia::Pixmap) -> Vec<u8> {
+pub fn pixmap_to_straight_rgba(pixmap: &resvg::tiny_skia::Pixmap) -> Vec<u8> {
     let mut straight_rgba = Vec::with_capacity((pixmap.width() * pixmap.height() * 4) as usize);
     for p in pixmap.pixels() {
         let a = p.alpha();
@@ -176,19 +176,40 @@ fn pixmap_to_straight_rgba(pixmap: &resvg::tiny_skia::Pixmap) -> Vec<u8> {
     straight_rgba
 }
 
+/// Decode a PNG byte slice and Lanczos3-downscale into a straight-alpha RGBA buffer (`Send`-safe).
+pub fn downscale_png_to_rgba(png_bytes: &[u8], target_w: u32, target_h: u32) -> Option<Vec<u8>> {
+    let pixmap = resvg::tiny_skia::Pixmap::decode_png(png_bytes).ok()?;
+    let src_w = pixmap.width();
+    let src_h = pixmap.height();
+
+    // Resample premultiplied pixels directly and un-premultiply only the smaller output buffer
+    let mut downscaled = lanczos3_downscale(pixmap.data(), src_w, src_h, target_w, target_h);
+    if downscaled.is_empty() {
+        return None;
+    }
+    for px in downscaled.chunks_exact_mut(4) {
+        let a = px[3];
+        if a == 0 {
+            px[0] = 0;
+            px[1] = 0;
+            px[2] = 0;
+        } else if a < 255 {
+            let a16 = a as u16;
+            px[0] = ((px[0] as u16 * 255) / a16).min(255) as u8;
+            px[1] = ((px[1] as u16 * 255) / a16).min(255) as u8;
+            px[2] = ((px[2] as u16 * 255) / a16).min(255) as u8;
+        }
+    }
+    Some(downscaled)
+}
+
 /// Helper: Load and Lanczos3-downscale an image into a slint::Image
 pub fn create_lanczos_scaled_image(
     png_bytes: &[u8],
     target_w: u32,
     target_h: u32,
 ) -> Option<Image> {
-    let pixmap = resvg::tiny_skia::Pixmap::decode_png(png_bytes).ok()?;
-    let src_w = pixmap.width();
-    let src_h = pixmap.height();
-    let straight_rgba = pixmap_to_straight_rgba(&pixmap);
-
-    let downscaled = lanczos3_downscale(&straight_rgba, src_w, src_h, target_w, target_h);
-
+    let downscaled = downscale_png_to_rgba(png_bytes, target_w, target_h)?;
     let pixel_buffer =
         SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(&downscaled, target_w, target_h);
     Some(Image::from_rgba8(pixel_buffer))

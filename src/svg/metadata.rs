@@ -126,23 +126,139 @@ fn format_bytes(bytes: u64) -> String {
     }
 }
 
-fn extract_view_box(raw_svg: &[u8]) -> Option<String> {
-    let s = std::str::from_utf8(raw_svg).ok()?;
-    let s_lower = s.to_lowercase();
-    let svg_start = s_lower.find("<svg")?;
-    let svg_end = s[svg_start..].find('>')? + svg_start;
-    let header = &s[svg_start..svg_end];
-
-    // Find viewBox=" or viewBox=' (case-insensitive)
-    let vb_idx = header.to_lowercase().find("viewbox")?;
-    let rem = &header[vb_idx + 7..];
-    let eq_idx = rem.find('=')?;
-    let val_rem = rem[eq_idx + 1..].trim_start();
-    let quote = val_rem.chars().next()?;
-    if quote == '"' || quote == '\'' {
-        let val_body = &val_rem[1..];
-        let end_quote = val_body.find(quote)?;
-        return Some(val_body[..end_quote].trim().to_string());
+pub fn extract_view_box(raw_svg: &[u8]) -> Option<String> {
+    // Strip UTF-8 BOM if present and locate the root <svg ...> start tag while skipping
+    // comments, processing instructions, CDATA sections, and DOCTYPE declarations.
+    let mut b = raw_svg;
+    if b.starts_with(b"\xEF\xBB\xBF") {
+        b = &b[3..];
     }
+
+    let mut i = 0;
+    let mut found_svg_tag = false;
+    while i < b.len() {
+        if b[i..].starts_with(b"<!--") {
+            if let Some(end) = b[i + 4..].windows(3).position(|w| w == b"-->") {
+                i += 4 + end + 3;
+                continue;
+            }
+            return None;
+        }
+        if b[i..].starts_with(b"<?") {
+            if let Some(end) = b[i + 2..].windows(2).position(|w| w == b"?>") {
+                i += 2 + end + 2;
+                continue;
+            }
+            return None;
+        }
+        if b[i..].starts_with(b"<![CDATA[") {
+            if let Some(end) = b[i + 9..].windows(3).position(|w| w == b"]]>") {
+                i += 9 + end + 3;
+                continue;
+            }
+            return None;
+        }
+        if b[i..].starts_with(b"<!") {
+            i += 2;
+            let mut quote: Option<u8> = None;
+            while i < b.len() {
+                let ch = b[i];
+                i += 1;
+                if let Some(q) = quote {
+                    if ch == q {
+                        quote = None;
+                    }
+                } else if ch == b'"' || ch == b'\'' {
+                    quote = Some(ch);
+                } else if ch == b'>' {
+                    break;
+                }
+            }
+            continue;
+        }
+        if b.get(i..i + 4)
+            .is_some_and(|s| s.eq_ignore_ascii_case(b"<svg"))
+        {
+            let next = b.get(i + 4).copied();
+            if next.is_some_and(|c| c.is_ascii_whitespace() || c == b'>' || c == b'/') {
+                i += 4;
+                found_svg_tag = true;
+                break;
+            }
+        }
+        i += 1;
+    }
+
+    if !found_svg_tag {
+        return None;
+    }
+
+    // Parse attributes inside the opening <svg ...> tag safely on ASCII boundaries.
+    while i < b.len() {
+        while i < b.len() && b[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= b.len() || b[i] == b'>' {
+            break;
+        }
+        if b[i] == b'/' {
+            i += 1;
+            continue;
+        }
+
+        let name_start = i;
+        while i < b.len()
+            && !b[i].is_ascii_whitespace()
+            && b[i] != b'='
+            && b[i] != b'>'
+            && b[i] != b'/'
+        {
+            i += 1;
+        }
+        let attr_name = &b[name_start..i];
+
+        while i < b.len() && b[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if b.get(i) != Some(&b'=') {
+            continue;
+        }
+        i += 1;
+
+        while i < b.len() && b[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= b.len() {
+            break;
+        }
+
+        let val_bytes = if b[i] == b'"' || b[i] == b'\'' {
+            let quote = b[i];
+            i += 1;
+            let val_start = i;
+            while i < b.len() && b[i] != quote {
+                i += 1;
+            }
+            if i >= b.len() {
+                return None;
+            }
+            let slice = &b[val_start..i];
+            i += 1;
+            slice
+        } else {
+            let val_start = i;
+            while i < b.len() && !b[i].is_ascii_whitespace() && b[i] != b'>' && b[i] != b'/' {
+                i += 1;
+            }
+            &b[val_start..i]
+        };
+
+        if attr_name.eq_ignore_ascii_case(b"viewbox") {
+            return std::str::from_utf8(val_bytes)
+                .ok()
+                .map(|s| s.trim().to_string());
+        }
+    }
+
     None
 }

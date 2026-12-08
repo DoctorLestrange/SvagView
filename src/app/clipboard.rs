@@ -10,18 +10,7 @@ pub fn copy_image_to_clipboard(pixmap: &Pixmap) -> Result<(), String> {
 
     // Convert tiny-skia's premultiplied RGBA into standard straight RGBA
     // to prevent dark halos and fringing when pasted into external editors/browsers
-    let mut straight_rgba = Vec::with_capacity(width * height * 4);
-    for p in pixmap.pixels() {
-        let a = p.alpha();
-        if a > 0 {
-            let r = ((p.red() as u16 * 255) / a as u16).min(255) as u8;
-            let g = ((p.green() as u16 * 255) / a as u16).min(255) as u8;
-            let b = ((p.blue() as u16 * 255) / a as u16).min(255) as u8;
-            straight_rgba.extend_from_slice(&[r, g, b, a]);
-        } else {
-            straight_rgba.extend_from_slice(&[0, 0, 0, 0]);
-        }
-    }
+    let straight_rgba = crate::svg::pixmap_to_straight_rgba(pixmap);
 
     let img_data = ImageData {
         width,

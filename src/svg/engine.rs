@@ -4,10 +4,44 @@ use resvg::tiny_skia::{
 use resvg::usvg::{self, fontdb, Tree};
 use slint::{Image, Rgba8Pixel, SharedPixelBuffer};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex, Once, OnceLock};
 use std::time::Instant;
 
 use super::metadata::SvgMetadata;
+
+static SYSTEM_FONTDB: OnceLock<Arc<fontdb::Database>> = OnceLock::new();
+static SYSTEM_FONTDB_START: Once = Once::new();
+static SYSTEM_FONTDB_READY: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
+
+fn contains_ascii_case_insensitive(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return false;
+    }
+    haystack
+        .windows(needle.len())
+        .any(|window| window.eq_ignore_ascii_case(needle))
+}
+
+fn svg_may_need_system_fonts(data: &[u8]) -> bool {
+    contains_ascii_case_insensitive(data, b"<text")
+        || contains_ascii_case_insensitive(data, b":text")
+}
+
+fn system_fontdb() -> Arc<fontdb::Database> {
+    if let Some(db) = SYSTEM_FONTDB.get() {
+        return Arc::clone(db);
+    }
+    SvgEngine::preload_system_fonts();
+    let (lock, cvar) = &SYSTEM_FONTDB_READY;
+    let mut ready = lock.lock().unwrap_or_else(|e| e.into_inner());
+    while !*ready {
+        ready = cvar.wait(ready).unwrap_or_else(|e| e.into_inner());
+    }
+    SYSTEM_FONTDB
+        .get()
+        .cloned()
+        .unwrap_or_else(|| Arc::new(fontdb::Database::new()))
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[allow(dead_code)]
@@ -46,18 +80,33 @@ pub struct SvgDocument {
 }
 
 pub struct SvgEngine {
-    fontdb: Arc<fontdb::Database>,
+    empty_fontdb: Arc<fontdb::Database>,
     current_doc: Option<Arc<SvgDocument>>,
 }
 
 impl SvgEngine {
+    /// Start loading system fonts once on a background thread so UI startup
+    /// never blocks scanning thousands of installed font files.
+    pub fn preload_system_fonts() {
+        SYSTEM_FONTDB_START.call_once(|| {
+            std::thread::spawn(|| {
+                let mut db = fontdb::Database::new();
+                db.load_system_fonts();
+                let _ = SYSTEM_FONTDB.set(Arc::new(db));
+                let (lock, cvar) = &SYSTEM_FONTDB_READY;
+                if let Ok(mut ready) = lock.lock() {
+                    *ready = true;
+                    cvar.notify_all();
+                }
+            });
+        });
+    }
+
     pub fn new() -> Self {
-        let mut db = fontdb::Database::new();
-        db.load_system_fonts();
-        let fontdb = Arc::new(db);
+        Self::preload_system_fonts();
 
         Self {
-            fontdb,
+            empty_fontdb: Arc::new(fontdb::Database::new()),
             current_doc: None,
         }
     }
@@ -89,8 +138,14 @@ impl SvgEngine {
             }
         }
 
+        let fontdb = if svg_may_need_system_fonts(&final_data) {
+            system_fontdb()
+        } else {
+            Arc::clone(&self.empty_fontdb)
+        };
+
         let opt = usvg::Options {
-            fontdb: Arc::clone(&self.fontdb),
+            fontdb,
             font_family: "sans-serif".to_string(),
             ..Default::default()
         };

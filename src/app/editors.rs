@@ -67,26 +67,39 @@ pub fn detect_editors() -> Vec<SvgEditor> {
 
 fn normalize_path<P: AsRef<Path>>(p: P) -> PathBuf {
     let path = p.as_ref();
-    if path.is_absolute() {
-        path.to_path_buf()
-    } else if let Ok(cwd) = std::env::current_dir() {
-        cwd.join(path)
-    } else {
-        path.to_path_buf()
-    }
+    std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
 pub fn open_in_editor<P: AsRef<Path>>(editor: &SvgEditor, file_path: P) -> Result<(), String> {
     let path = normalize_path(file_path);
-    Command::new(&editor.executable)
-        .arg(&path)
-        .spawn()
+    if !path.is_file() {
+        return Err(format!("File not found: {}", path.display()));
+    }
+    let mut cmd = Command::new(&editor.executable);
+    cmd.arg(&path);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let is_script = editor
+            .executable
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"));
+        if is_script {
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+    }
+    cmd.spawn()
         .map_err(|e| format!("Failed to launch {}: {}", editor.name, e))?;
     Ok(())
 }
 
 pub fn open_in_system_default<P: AsRef<Path>>(file_path: P) -> Result<(), String> {
     let path = normalize_path(file_path);
+    if !path.is_file() {
+        return Err(format!("File not found: {}", path.display()));
+    }
     open::that(&path).map_err(|e| format!("Failed to open with system default: {}", e))
 }
 
@@ -101,12 +114,10 @@ fn check_path(p: PathBuf) -> Option<PathBuf> {
 fn find_in_path(binary_name: &str) -> Option<PathBuf> {
     if let Ok(path_var) = std::env::var("PATH") {
         for dir in std::env::split_paths(&path_var) {
-            let candidate = dir.join(binary_name);
-            if candidate.is_file() {
-                return Some(candidate);
-            }
             #[cfg(windows)]
             {
+                // Skip extensionless Unix/WSL wrapper scripts (e.g. VS Code's `bin/code`)
+                // which fail with ERROR_BAD_EXE_FORMAT when spawned directly on Windows.
                 let candidate_exe = dir.join(format!("{}.exe", binary_name));
                 if candidate_exe.is_file() {
                     return Some(candidate_exe);
@@ -114,6 +125,13 @@ fn find_in_path(binary_name: &str) -> Option<PathBuf> {
                 let candidate_cmd = dir.join(format!("{}.cmd", binary_name));
                 if candidate_cmd.is_file() {
                     return Some(candidate_cmd);
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                let candidate = dir.join(binary_name);
+                if candidate.is_file() {
+                    return Some(candidate);
                 }
             }
         }
@@ -259,15 +277,11 @@ fn find_affinity() -> Option<PathBuf> {
 }
 
 fn find_vscode() -> Option<PathBuf> {
-    if let Some(p) = find_in_path("code") {
-        return Some(p);
-    }
-
     #[cfg(windows)]
     {
         let candidates = [
-            r"C:\Program Files\Microsoft VS Code\bin\code.cmd",
             r"C:\Program Files\Microsoft VS Code\Code.exe",
+            r"C:\Program Files\Microsoft VS Code\bin\code.cmd",
         ];
         for c in candidates {
             if let Some(p) = check_path(PathBuf::from(c)) {
@@ -284,6 +298,10 @@ fn find_vscode() -> Option<PathBuf> {
                 return Some(found);
             }
         }
+    }
+
+    if let Some(p) = find_in_path("code") {
+        return Some(p);
     }
 
     None
