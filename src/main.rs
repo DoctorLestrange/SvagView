@@ -7,8 +7,8 @@ use app::{
     copy_image_to_clipboard, copy_text_to_clipboard, detect_editors, open_in_editor,
     open_in_system_default, AppConfig, AppState, BackgroundStyle,
 };
-use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
-use std::cell::RefCell;
+use slint::{ComponentHandle, ModelRc, Rgba8Pixel, SharedPixelBuffer, SharedString, VecModel};
+use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
 use svg::{
@@ -19,11 +19,93 @@ slint::include_modules!();
 
 type DragAnchor = Option<(f32, f32, f32, f32)>;
 
+#[cfg(windows)]
+fn find_current_thread_svagview_hwnd() -> isize {
+    unsafe extern "system" {
+        fn GetCurrentThreadId() -> u32;
+        fn EnumThreadWindows(
+            dw_thread_id: u32,
+            lpfn: unsafe extern "system" fn(isize, isize) -> i32,
+            lparam: isize,
+        ) -> i32;
+        fn GetWindowTextW(hwnd: isize, lp_string: *mut u16, n_max_count: i32) -> i32;
+        fn IsWindow(hwnd: isize) -> i32;
+    }
+
+    thread_local! {
+        static CACHED_HWND: Cell<isize> = const { Cell::new(0) };
+    }
+
+    let cached = CACHED_HWND.with(|c| c.get());
+    if cached != 0 && unsafe { IsWindow(cached) != 0 } {
+        return cached;
+    }
+
+    const PREFIX: [u16; 8] = [
+        b'S' as u16,
+        b'v' as u16,
+        b'a' as u16,
+        b'g' as u16,
+        b'V' as u16,
+        b'i' as u16,
+        b'e' as u16,
+        b'w' as u16,
+    ];
+
+    unsafe extern "system" fn enum_proc(hwnd: isize, lparam: isize) -> i32 {
+        let mut buf = [0u16; 32];
+        let len = unsafe { GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+        if len >= PREFIX.len() as i32 && buf[..PREFIX.len()] == PREFIX {
+            unsafe {
+                *(lparam as *mut isize) = hwnd;
+            }
+            return 0;
+        }
+        1
+    }
+
+    let mut found: isize = 0;
+    unsafe {
+        let tid = GetCurrentThreadId();
+        EnumThreadWindows(tid, enum_proc, (&mut found as *mut isize) as isize);
+    }
+    if found != 0 {
+        CACHED_HWND.with(|c| c.set(found));
+    }
+    found
+}
+
+#[cfg(windows)]
+fn show_hwnd_maximized(hwnd: isize) {
+    const SW_SHOWMAXIMIZED: i32 = 3;
+    unsafe extern "system" {
+        fn ShowWindow(hwnd: isize, n_cmd_show: i32) -> i32;
+    }
+    if hwnd != 0 {
+        unsafe {
+            ShowWindow(hwnd, SW_SHOWMAXIMIZED);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn is_hwnd_zoomed(hwnd: isize) -> bool {
+    unsafe extern "system" {
+        fn IsZoomed(hwnd: isize) -> i32;
+    }
+    hwnd != 0 && unsafe { IsZoomed(hwnd) != 0 }
+}
+
 /// Capture current window maximized state and, when in normal windowed mode,
 /// update the stored window position and size in memory.
 fn capture_window_state(win: &MainWindow, cfg: &mut AppConfig) {
     let w = win.window();
-    let is_max = w.is_maximized();
+    #[cfg(windows)]
+    let os_zoomed = is_hwnd_zoomed(find_current_thread_svagview_hwnd());
+    #[cfg(not(windows))]
+    let os_zoomed = false;
+
+    let is_max = w.is_maximized() || os_zoomed;
     let is_min = w.is_minimized();
     let is_full = w.is_fullscreen();
     cfg.window_maximized = is_max;
@@ -34,15 +116,143 @@ fn capture_window_state(win: &MainWindow, cfg: &mut AppConfig) {
     }
 }
 
+/// Capture current window state, sanitize preferences, and persist config to disk.
+fn save_config_with_window(win: &MainWindow, config: &RefCell<AppConfig>) {
+    let mut cfg = config.borrow_mut();
+    cfg.sanitize();
+    capture_window_state(win, &mut cfg);
+    let _ = cfg.save();
+}
+
+fn scale_preset_to_f32(preset: i32) -> f32 {
+    match preset {
+        2 => 2.0,
+        4 => 4.0,
+        8 => 8.0,
+        _ => 1.0,
+    }
+}
+
+fn format_export_dimensions(width: f32, height: f32, preset: i32) -> SharedString {
+    let scale = scale_preset_to_f32(preset);
+    SharedString::from(format!(
+        "{:.0} × {:.0} px",
+        (width * scale).round(),
+        (height * scale).round()
+    ))
+}
+
+/// Apply multiplicative zoom centered around a viewport point `(anchor_x, anchor_y)`.
+fn zoom_at_point(
+    win: &MainWindow,
+    engine: &RefCell<SvgEngine>,
+    state: &RefCell<AppState>,
+    factor: f32,
+    anchor_x: f32,
+    anchor_y: f32,
+    update_view: &dyn Fn(),
+) {
+    let cw = win.get_canvas_width();
+    let ch = win.get_canvas_height();
+    if cw <= 0.0 || ch <= 0.0 || !cw.is_finite() || !ch.is_finite() {
+        return;
+    }
+    let eng = engine.borrow();
+    let Some(doc) = eng.current_document() else {
+        return;
+    };
+    let svg_w = doc.metadata.width;
+    let svg_h = doc.metadata.height;
+    if svg_w <= 0.0 || svg_h <= 0.0 || !svg_w.is_finite() || !svg_h.is_finite() {
+        return;
+    }
+
+    let mut st = state.borrow_mut();
+    let old_zoom = if st.zoom.is_finite() && st.zoom > 0.0 {
+        st.zoom
+    } else {
+        1.0
+    };
+    let new_zoom = (old_zoom * factor).clamp(0.01, 500.0);
+    if (new_zoom - old_zoom).abs() < 1e-5 {
+        return;
+    }
+
+    let old_pan_x = if st.pan_x.is_finite() { st.pan_x } else { 0.0 };
+    let old_pan_y = if st.pan_y.is_finite() { st.pan_y } else { 0.0 };
+
+    let old_top_left_x = (cw - svg_w * old_zoom) / 2.0 + old_pan_x;
+    let old_top_left_y = (ch - svg_h * old_zoom) / 2.0 + old_pan_y;
+
+    let svg_pt_x = (anchor_x - old_top_left_x) / old_zoom;
+    let svg_pt_y = (anchor_y - old_top_left_y) / old_zoom;
+
+    let new_top_left_x = anchor_x - svg_pt_x * new_zoom;
+    let new_top_left_y = anchor_y - svg_pt_y * new_zoom;
+
+    let new_pan_x = new_top_left_x - (cw - svg_w * new_zoom) / 2.0;
+    let new_pan_y = new_top_left_y - (ch - svg_h * new_zoom) / 2.0;
+
+    st.pan_x = if new_pan_x.is_finite() {
+        new_pan_x
+    } else {
+        0.0
+    };
+    st.pan_y = if new_pan_y.is_finite() {
+        new_pan_y
+    } else {
+        0.0
+    };
+    st.zoom = new_zoom;
+
+    drop(st);
+    drop(eng);
+    update_view();
+}
+
 fn main() -> Result<(), slint::PlatformError> {
+    const BANNER_BYTES: &[u8] = include_bytes!("../resources/SvagView_Logo_Banner_with_Text.png");
+    const APP_ICO_BYTES: &[u8] = include_bytes!("../resources/SvagView_Logo_Icon.ico");
+    const INITIAL_BANNER_W: u32 = 500;
+    const INITIAL_BANNER_H: u32 = 121;
+
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(first) = args.get(1) {
+        if first == "--version" || first == "-V" {
+            println!("SvagView {}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
+        if first == "--help" || first == "-h" {
+            println!(
+                "SvagView {}\nUsage: svagview [FILE.svg|FILE.svgz]",
+                env!("CARGO_PKG_VERSION")
+            );
+            return Ok(());
+        }
+    }
+    let launch_file = args.get(1).map(PathBuf::from);
+
+    // Start slow background tasks (6k+ font indexing, editor path scan, and banner downscale)
+    // in parallel with MainWindow initialization so launch is not blocked on I/O or CPU work.
+    svg::SvgEngine::preload_system_fonts();
+    let editors_handle = std::thread::spawn(detect_editors);
+    let banner_handle = if launch_file.is_none() {
+        Some(std::thread::spawn(|| {
+            svg::downscale_png_to_rgba(BANNER_BYTES, INITIAL_BANNER_W, INITIAL_BANNER_H)
+        }))
+    } else {
+        None
+    };
+
     let window = MainWindow::new()?;
+    window.set_app_version(SharedString::from(env!("CARGO_PKG_VERSION")));
 
     let engine = Rc::new(RefCell::new(SvgEngine::new()));
     let state = Rc::new(RefCell::new(AppState::default()));
     let drag_start: Rc<RefCell<DragAnchor>> = Rc::new(RefCell::new(None));
 
-    // Detect installed editors (Inkscape, Illustrator, CorelDRAW, Affinity, VS Code)
-    let detected_editors = detect_editors();
+    // Collect detected editors (already finished concurrently during MainWindow::new)
+    let detected_editors = editors_handle.join().unwrap_or_else(|_| detect_editors());
     let editors_store = Rc::new(detected_editors.clone());
 
     let editor_models: Vec<EditorInfo> = detected_editors
@@ -83,26 +293,64 @@ fn main() -> Result<(), slint::PlatformError> {
             .set_position(slint::PhysicalPosition::new(x, y));
     }
     if initial_cfg.window_maximized {
+        #[cfg(not(windows))]
         window.window().set_maximized(true);
+
+        // On Windows, winit's initial `maximized = true` while hidden triggers ShowWindow(SW_MAXIMIZE)
+        // followed immediately by ShowWindow(SW_HIDE), causing a ~10ms phantom window flash before the
+        // first frame is ready. Instead, maximize with SW_SHOWMAXIMIZED once the first frame finishes.
+        #[cfg(windows)]
+        {
+            let applied = Cell::new(false);
+            let window_weak = window.as_weak();
+            if window
+                .window()
+                .set_rendering_notifier(move |state, _api| {
+                    if matches!(state, slint::RenderingState::AfterRendering) && !applied.get() {
+                        applied.set(true);
+                        let hwnd = find_current_thread_svagview_hwnd();
+                        show_hwnd_maximized(hwnd);
+                        if let Some(win) = window_weak.upgrade() {
+                            win.window().request_redraw();
+                        }
+                    }
+                })
+                .is_err()
+            {
+                window.window().set_maximized(true);
+            }
+        }
     }
 
-    // Static embedded banner and icon assets
-    const BANNER_BYTES: &[u8] = include_bytes!("../resources/SvagView_Logo_Banner_with_Text.png");
-    const APP_ICO_BYTES: &[u8] = include_bytes!("../resources/SvagView_Logo_Icon.ico");
-
-    // Initialize crisp window/UI app icon and Lanczos3 downscaled opening banner
+    // Initialize crisp window/UI app icon and opening banner (avoiding redundant re-scales)
     let scale_factor = window.window().scale_factor();
     let icon_target_px = ((64.0 * scale_factor).round() as u32).clamp(64, 256);
     if let Some(app_icon) = svg::decode_ico_to_slint_image(APP_ICO_BYTES, icon_target_px) {
         window.set_app_icon(app_icon);
     }
 
-    let banner_target_w = (500.0 * scale_factor).round() as u32;
-    let banner_target_h = ((banner_target_w as f32) * (794.0 / 3290.0)).round() as u32;
-    if let Some(banner_img) =
-        svg::create_lanczos_scaled_image(BANNER_BYTES, banner_target_w, banner_target_h)
-    {
-        window.set_banner_image(banner_img);
+    let last_banner_target_w = Rc::new(Cell::new(0u32));
+    if let Some(handle) = banner_handle {
+        let banner_target_w = (500.0 * scale_factor).round() as u32;
+        if banner_target_w == INITIAL_BANNER_W {
+            if let Ok(Some(rgba)) = handle.join() {
+                let pixel_buffer = SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(
+                    &rgba,
+                    INITIAL_BANNER_W,
+                    INITIAL_BANNER_H,
+                );
+                window.set_banner_image(slint::Image::from_rgba8(pixel_buffer));
+                last_banner_target_w.set(INITIAL_BANNER_W);
+            }
+        } else {
+            let banner_target_h = ((banner_target_w as f32) * (794.0 / 3290.0)).round() as u32;
+            if let Some(banner_img) =
+                svg::create_lanczos_scaled_image(BANNER_BYTES, banner_target_w, banner_target_h)
+            {
+                window.set_banner_image(banner_img);
+                last_banner_target_w.set(banner_target_w);
+            }
+        }
     }
 
     // Helper: Toast notification banner
@@ -291,20 +539,12 @@ fn main() -> Result<(), slint::PlatformError> {
                     win.set_meta_filters(doc.metadata.filter_count as i32);
 
                     // Update export dimensions display
-                    let sw = doc.metadata.width;
-                    let sh = doc.metadata.height;
                     let preset = win.get_export_scale_preset();
-                    let scale = match preset {
-                        2 => 2.0,
-                        4 => 4.0,
-                        8 => 8.0,
-                        _ => 1.0,
-                    };
-                    win.set_export_dimensions_text(SharedString::from(format!(
-                        "{:.0} × {:.0} px",
-                        (sw * scale).round(),
-                        (sh * scale).round()
-                    )));
+                    win.set_export_dimensions_text(format_export_dimensions(
+                        doc.metadata.width,
+                        doc.metadata.height,
+                        preset,
+                    ));
 
                     win.set_has_document(true);
 
@@ -450,25 +690,16 @@ fn main() -> Result<(), slint::PlatformError> {
             };
             {
                 let mut cfg = config.borrow_mut();
-                cfg.export_scale_preset = preset as u8;
-                capture_window_state(&win, &mut cfg);
-                let _ = cfg.save();
+                cfg.export_scale_preset = u8::try_from(preset).unwrap_or(1);
             }
+            save_config_with_window(&win, &config);
             let eng = engine.borrow();
             if let Some(doc) = eng.current_document() {
-                let scale = match preset {
-                    2 => 2.0,
-                    4 => 4.0,
-                    8 => 8.0,
-                    _ => 1.0,
-                };
-                let sw = doc.metadata.width;
-                let sh = doc.metadata.height;
-                win.set_export_dimensions_text(SharedString::from(format!(
-                    "{:.0} × {:.0} px",
-                    (sw * scale).round(),
-                    (sh * scale).round()
-                )));
+                win.set_export_dimensions_text(format_export_dimensions(
+                    doc.metadata.width,
+                    doc.metadata.height,
+                    preset,
+                ));
             }
         });
     }
@@ -561,11 +792,14 @@ fn main() -> Result<(), slint::PlatformError> {
         window.on_export_png_action(move |scale_preset, bg_mode| {
             {
                 let mut cfg = config.borrow_mut();
-                cfg.export_scale_preset = scale_preset as u8;
-                cfg.export_bg_mode = bg_mode as u8;
-                if let Some(win) = window_weak.upgrade() {
-                    capture_window_state(&win, &mut cfg);
-                }
+                cfg.export_scale_preset = u8::try_from(scale_preset).unwrap_or(1);
+                cfg.export_bg_mode = u8::try_from(bg_mode).unwrap_or(0);
+            }
+            if let Some(win) = window_weak.upgrade() {
+                save_config_with_window(&win, &config);
+            } else {
+                let mut cfg = config.borrow_mut();
+                cfg.sanitize();
                 let _ = cfg.save();
             }
 
@@ -575,12 +809,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 return;
             };
 
-            let scale = match scale_preset {
-                2 => 2.0,
-                4 => 4.0,
-                8 => 8.0,
-                _ => 1.0,
-            };
+            let scale = scale_preset_to_f32(scale_preset);
 
             let bg = match bg_mode {
                 1 => ExportBackground::White,
@@ -674,22 +903,19 @@ fn main() -> Result<(), slint::PlatformError> {
             let Some(win) = window_weak.upgrade() else {
                 return;
             };
+            let normalized_mode = if (0..=3).contains(&mode) { mode } else { 1 };
             let mut st = state.borrow_mut();
-            st.bg_style = match mode {
+            st.bg_style = match normalized_mode {
                 0 => BackgroundStyle::Checkerboard,
                 2 => BackgroundStyle::Black,
                 3 => BackgroundStyle::Custom,
                 _ => BackgroundStyle::White,
             };
-            win.set_bg_mode(mode);
+            win.set_bg_mode(normalized_mode);
             drop(st);
 
-            {
-                let mut cfg = config.borrow_mut();
-                cfg.bg_mode = mode as u8;
-                capture_window_state(&win, &mut cfg);
-                let _ = cfg.save();
-            }
+            config.borrow_mut().bg_mode = normalized_mode as u8;
+            save_config_with_window(&win, &config);
 
             update_view();
         });
@@ -716,12 +942,8 @@ fn main() -> Result<(), slint::PlatformError> {
             win.set_bg_mode(next_mode.1);
             drop(st);
 
-            {
-                let mut cfg = config.borrow_mut();
-                cfg.bg_mode = next_mode.1 as u8;
-                capture_window_state(&win, &mut cfg);
-                let _ = cfg.save();
-            }
+            config.borrow_mut().bg_mode = next_mode.1 as u8;
+            save_config_with_window(&win, &config);
 
             update_view();
         });
@@ -740,12 +962,8 @@ fn main() -> Result<(), slint::PlatformError> {
             let new_mode = !current;
             win.set_is_light_mode(new_mode);
 
-            {
-                let mut cfg = config.borrow_mut();
-                cfg.is_light_mode = new_mode;
-                capture_window_state(&win, &mut cfg);
-                let _ = cfg.save();
-            }
+            config.borrow_mut().is_light_mode = new_mode;
+            save_config_with_window(&win, &config);
 
             update_view();
         });
@@ -761,62 +979,15 @@ fn main() -> Result<(), slint::PlatformError> {
             let Some(win) = window_weak.upgrade() else {
                 return;
             };
-            let cw = win.get_canvas_width();
-            let ch = win.get_canvas_height();
-            if cw <= 0.0 || ch <= 0.0 || !cw.is_finite() || !ch.is_finite() {
-                return;
-            }
-            let eng = engine.borrow();
-            let Some(doc) = eng.current_document() else {
-                return;
-            };
-            let svg_w = doc.metadata.width;
-            let svg_h = doc.metadata.height;
-            if svg_w <= 0.0 || svg_h <= 0.0 || !svg_w.is_finite() || !svg_h.is_finite() {
-                return;
-            }
-            let mut st = state.borrow_mut();
-
-            let mx = cw / 2.0;
-            let my = ch / 2.0;
-
-            let old_zoom = if st.zoom.is_finite() && st.zoom > 0.0 {
-                st.zoom
-            } else {
-                1.0
-            };
-            let old_pan_x = if st.pan_x.is_finite() { st.pan_x } else { 0.0 };
-            let old_pan_y = if st.pan_y.is_finite() { st.pan_y } else { 0.0 };
-
-            let new_zoom = (old_zoom * 1.25).clamp(0.01, 500.0);
-
-            let old_top_left_x = (cw - svg_w * old_zoom) / 2.0 + old_pan_x;
-            let old_top_left_y = (ch - svg_h * old_zoom) / 2.0 + old_pan_y;
-
-            let svg_pt_x = (mx - old_top_left_x) / old_zoom;
-            let svg_pt_y = (my - old_top_left_y) / old_zoom;
-
-            let new_top_left_x = mx - svg_pt_x * new_zoom;
-            let new_top_left_y = my - svg_pt_y * new_zoom;
-
-            let new_pan_x = new_top_left_x - (cw - svg_w * new_zoom) / 2.0;
-            let new_pan_y = new_top_left_y - (ch - svg_h * new_zoom) / 2.0;
-
-            st.pan_x = if new_pan_x.is_finite() {
-                new_pan_x
-            } else {
-                0.0
-            };
-            st.pan_y = if new_pan_y.is_finite() {
-                new_pan_y
-            } else {
-                0.0
-            };
-            st.zoom = new_zoom;
-
-            drop(st);
-            drop(eng);
-            update_view();
+            zoom_at_point(
+                &win,
+                &engine,
+                &state,
+                1.25,
+                win.get_canvas_width() / 2.0,
+                win.get_canvas_height() / 2.0,
+                &update_view,
+            );
         });
     }
 
@@ -830,62 +1001,15 @@ fn main() -> Result<(), slint::PlatformError> {
             let Some(win) = window_weak.upgrade() else {
                 return;
             };
-            let cw = win.get_canvas_width();
-            let ch = win.get_canvas_height();
-            if cw <= 0.0 || ch <= 0.0 || !cw.is_finite() || !ch.is_finite() {
-                return;
-            }
-            let eng = engine.borrow();
-            let Some(doc) = eng.current_document() else {
-                return;
-            };
-            let svg_w = doc.metadata.width;
-            let svg_h = doc.metadata.height;
-            if svg_w <= 0.0 || svg_h <= 0.0 || !svg_w.is_finite() || !svg_h.is_finite() {
-                return;
-            }
-            let mut st = state.borrow_mut();
-
-            let mx = cw / 2.0;
-            let my = ch / 2.0;
-
-            let old_zoom = if st.zoom.is_finite() && st.zoom > 0.0 {
-                st.zoom
-            } else {
-                1.0
-            };
-            let old_pan_x = if st.pan_x.is_finite() { st.pan_x } else { 0.0 };
-            let old_pan_y = if st.pan_y.is_finite() { st.pan_y } else { 0.0 };
-
-            let new_zoom = (old_zoom / 1.25).clamp(0.01, 500.0);
-
-            let old_top_left_x = (cw - svg_w * old_zoom) / 2.0 + old_pan_x;
-            let old_top_left_y = (ch - svg_h * old_zoom) / 2.0 + old_pan_y;
-
-            let svg_pt_x = (mx - old_top_left_x) / old_zoom;
-            let svg_pt_y = (my - old_top_left_y) / old_zoom;
-
-            let new_top_left_x = mx - svg_pt_x * new_zoom;
-            let new_top_left_y = my - svg_pt_y * new_zoom;
-
-            let new_pan_x = new_top_left_x - (cw - svg_w * new_zoom) / 2.0;
-            let new_pan_y = new_top_left_y - (ch - svg_h * new_zoom) / 2.0;
-
-            st.pan_x = if new_pan_x.is_finite() {
-                new_pan_x
-            } else {
-                0.0
-            };
-            st.pan_y = if new_pan_y.is_finite() {
-                new_pan_y
-            } else {
-                0.0
-            };
-            st.zoom = new_zoom;
-
-            drop(st);
-            drop(eng);
-            update_view();
+            zoom_at_point(
+                &win,
+                &engine,
+                &state,
+                1.0 / 1.25,
+                win.get_canvas_width() / 2.0,
+                win.get_canvas_height() / 2.0,
+                &update_view,
+            );
         });
     }
 
@@ -960,6 +1084,7 @@ fn main() -> Result<(), slint::PlatformError> {
         let update_view = update_view.clone();
         let window_weak = window.as_weak();
         let config = Rc::clone(&config);
+        let last_banner_target_w = Rc::clone(&last_banner_target_w);
         window.on_canvas_resized(move || {
             let Some(win) = window_weak.upgrade() else {
                 return;
@@ -970,9 +1095,12 @@ fn main() -> Result<(), slint::PlatformError> {
             } else {
                 let sf = win.window().scale_factor();
                 let tw = (500.0 * sf).round() as u32;
-                let th = ((tw as f32) * (794.0 / 3290.0)).round() as u32;
-                if let Some(b_img) = svg::create_lanczos_scaled_image(BANNER_BYTES, tw, th) {
-                    win.set_banner_image(b_img);
+                if tw != last_banner_target_w.get() {
+                    let th = ((tw as f32) * (794.0 / 3290.0)).round() as u32;
+                    if let Some(b_img) = svg::create_lanczos_scaled_image(BANNER_BYTES, tw, th) {
+                        win.set_banner_image(b_img);
+                        last_banner_target_w.set(tw);
+                    }
                 }
             }
         });
@@ -992,64 +1120,16 @@ fn main() -> Result<(), slint::PlatformError> {
             let Some(win) = window_weak.upgrade() else {
                 return;
             };
-            let eng = engine.borrow();
-            let Some(doc) = eng.current_document() else {
-                return;
-            };
-
-            let mut st = state.borrow_mut();
-
-            let canvas_w = win.get_canvas_width();
-            let canvas_h = win.get_canvas_height();
-            let svg_w = doc.metadata.width;
-            let svg_h = doc.metadata.height;
-
-            if canvas_w <= 0.0 || canvas_h <= 0.0 || svg_w <= 0.0 || svg_h <= 0.0 {
-                return;
-            }
-
             let factor = if delta_y > 0.0 { 1.2 } else { 1.0 / 1.2 };
-            let old_zoom = if st.zoom.is_finite() && st.zoom > 0.0 {
-                st.zoom
-            } else {
-                1.0
-            };
-            let new_zoom = (old_zoom * factor).clamp(0.01, 500.0);
-
-            if (new_zoom - old_zoom).abs() < 1e-5 {
-                return;
-            }
-
-            let old_pan_x = if st.pan_x.is_finite() { st.pan_x } else { 0.0 };
-            let old_pan_y = if st.pan_y.is_finite() { st.pan_y } else { 0.0 };
-
-            let old_top_left_x = (canvas_w - svg_w * old_zoom) / 2.0 + old_pan_x;
-            let old_top_left_y = (canvas_h - svg_h * old_zoom) / 2.0 + old_pan_y;
-
-            let svg_pt_x = (mouse_x - old_top_left_x) / old_zoom;
-            let svg_pt_y = (mouse_y - old_top_left_y) / old_zoom;
-
-            let new_top_left_x = mouse_x - svg_pt_x * new_zoom;
-            let new_top_left_y = mouse_y - svg_pt_y * new_zoom;
-
-            let new_pan_x = new_top_left_x - (canvas_w - svg_w * new_zoom) / 2.0;
-            let new_pan_y = new_top_left_y - (canvas_h - svg_h * new_zoom) / 2.0;
-
-            st.pan_x = if new_pan_x.is_finite() {
-                new_pan_x
-            } else {
-                0.0
-            };
-            st.pan_y = if new_pan_y.is_finite() {
-                new_pan_y
-            } else {
-                0.0
-            };
-            st.zoom = new_zoom;
-
-            drop(st);
-            drop(eng);
-            update_view();
+            zoom_at_point(
+                &win,
+                &engine,
+                &state,
+                factor,
+                mouse_x,
+                mouse_y,
+                &update_view,
+            );
         });
     }
 
@@ -1097,16 +1177,26 @@ fn main() -> Result<(), slint::PlatformError> {
     // Drag-and-drop file support
     {
         let load_file = load_file.clone();
+        let show_toast = show_toast.clone();
         window.on_file_dropped(move |data| {
             if let Ok(paths) = data.file_paths() {
+                let mut saw_any = false;
+                let mut found_svg = None;
                 for p in paths {
-                    if let Some(ext) = p.extension().and_then(|e| e.to_str()) {
-                        let ext_lower = ext.to_lowercase();
-                        if ext_lower == "svg" || ext_lower == "svgz" {
-                            load_file(p.to_path_buf());
-                            break;
-                        }
+                    saw_any = true;
+                    if p.is_file()
+                        && p.extension().and_then(|e| e.to_str()).is_some_and(|ext| {
+                            ext.eq_ignore_ascii_case("svg") || ext.eq_ignore_ascii_case("svgz")
+                        })
+                    {
+                        found_svg = Some(p.to_path_buf());
+                        break;
                     }
+                }
+                if let Some(svg_path) = found_svg {
+                    load_file(svg_path);
+                } else if saw_any {
+                    show_toast("Please drop a valid .svg or .svgz file", true);
                 }
             }
         });
@@ -1144,15 +1234,11 @@ fn main() -> Result<(), slint::PlatformError> {
     }
 
     // Open file from command line if supplied
-    let args: Vec<String> = std::env::args().collect();
-    if args.len() > 1 {
-        let p = PathBuf::from(&args[1]);
-        if p.is_file() {
-            let load_file = load_file.clone();
-            slint::Timer::single_shot(std::time::Duration::from_millis(50), move || {
-                load_file(p);
-            });
-        }
+    if let Some(p) = launch_file {
+        let load_file = load_file.clone();
+        slint::Timer::single_shot(std::time::Duration::from_millis(16), move || {
+            load_file(p);
+        });
     }
 
     window.run()

@@ -1,8 +1,9 @@
 use std::path::Path;
 use svagview::app::{detect_editors, AppConfig, AppState};
 use svagview::svg::{
-    decode_ico_to_slint_image, export_png, ExportBackground, ExportOptions, RenderBackground,
-    SvgEngine, ViewportParams,
+    decode_ico_to_slint_image, downscale_png_to_rgba, export_png, metadata::extract_view_box,
+    pixmap_to_straight_rgba, ExportBackground, ExportOptions, RenderBackground, SvgEngine,
+    ViewportParams,
 };
 
 #[test]
@@ -495,4 +496,121 @@ fn test_decode_app_ico_all_sizes() {
     // Invalid or truncated inputs should cleanly return None without panicking
     assert!(decode_ico_to_slint_image(&[], 64).is_none());
     assert!(decode_ico_to_slint_image(&[0, 0, 2, 0, 1, 0], 64).is_none());
+}
+
+#[test]
+fn test_text_svg_system_font_loading() {
+    let mut engine = SvgEngine::new();
+    let svg_with_text =
+        br##"<svg xmlns="http://www.w3.org/2000/svg" width="320" height="80" viewBox="0 0 320 80">
+        <text x="16" y="48" font-family="sans-serif" font-size="28" fill="#111111">SvagView</text>
+    </svg>"##
+            .to_vec();
+
+    let doc = engine
+        .load_data(svg_with_text, None)
+        .expect("Failed to parse SVG containing <text>");
+    assert_eq!(doc.metadata.width, 320.0);
+    assert_eq!(doc.metadata.height, 80.0);
+    assert!(doc.metadata.path_count > 0 || doc.metadata.text_count > 0);
+}
+
+#[test]
+fn test_downscale_png_to_rgba_banner() {
+    let banner_bytes = std::fs::read("resources/SvagView_Logo_Banner_with_Text.png")
+        .expect("Failed to read banner PNG");
+    let rgba =
+        downscale_png_to_rgba(&banner_bytes, 500, 121).expect("Failed to downscale banner PNG");
+    assert_eq!(rgba.len(), 500 * 121 * 4);
+    assert!(rgba.iter().any(|&b| b > 0));
+}
+
+#[test]
+fn test_extract_view_box_unicode_comments_and_attributes() {
+    // Non-ASCII uppercase characters whose UTF-8 lowercase expands byte length (İ -> i\u{307})
+    // must never panic, comments with fake <svg> must be skipped, and attribute names must
+    // match on exact boundaries rather than substrings like data-viewbox.
+    let svg = "\u{FEFF}<!-- İİİ <svg viewBox=\"0 0 99 99\"> -->\
+        <?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+        <SVG title=\"İ>test\" data-viewbox=\"9 9 9 9\" VIEWBOX = ' 10 20 300 400 ' width=\"300\">"
+        .as_bytes();
+    assert_eq!(extract_view_box(svg).as_deref(), Some("10 20 300 400"));
+
+    // No viewBox attribute returns None without panicking
+    let no_vb = "<!-- İİ --><svg width=\"10\" height=\"10\"></svg>".as_bytes();
+    assert_eq!(extract_view_box(no_vb), None);
+}
+
+#[test]
+fn test_app_state_relative_and_empty_dir_handling() {
+    let mut state = AppState::default();
+    let rel_path = std::path::PathBuf::from("test_assets/icon_dashboard.svg");
+    state.set_current_file(rel_path);
+    assert!(state.folder_files.len() >= 5);
+
+    let active = state
+        .current_path
+        .clone()
+        .expect("current_path should be set");
+    assert!(
+        active.is_absolute(),
+        "Normalized current_path should be absolute: {:?}",
+        active
+    );
+    let (idx, total) = state.current_file_info();
+    assert!(total >= 5);
+    assert_eq!(
+        state.folder_files.get(idx - 1),
+        Some(&active),
+        "Selected folder index {} must point to icon_dashboard.svg",
+        idx
+    );
+
+    // Empty dir argument cleanly falls back to '.' without panicking or crashing
+    let mut empty_dir_state = AppState::default();
+    empty_dir_state.refresh_folder(Path::new(""), None);
+}
+
+#[test]
+fn test_app_config_sanitize_out_of_bounds() {
+    let raw = r#"{
+        "is_light_mode": false,
+        "bg_mode": 99,
+        "export_scale_preset": 3,
+        "export_bg_mode": 7
+    }"#;
+    let mut cfg: AppConfig = serde_json::from_str(raw).unwrap();
+    cfg.sanitize();
+    assert!(!cfg.is_light_mode);
+    assert_eq!(cfg.bg_mode, 1);
+    assert_eq!(cfg.export_scale_preset, 1);
+    assert_eq!(cfg.export_bg_mode, 0);
+
+    let mut valid = AppConfig {
+        bg_mode: 2,
+        export_scale_preset: 4,
+        export_bg_mode: 1,
+        ..AppConfig::default()
+    };
+    valid.sanitize();
+    assert_eq!(valid.bg_mode, 2);
+    assert_eq!(valid.export_scale_preset, 4);
+    assert_eq!(valid.export_bg_mode, 1);
+}
+
+#[test]
+fn test_pixmap_to_straight_rgba_unpremultiplies() {
+    let mut pixmap = resvg::tiny_skia::Pixmap::new(2, 1).unwrap();
+    let data = pixmap.data_mut();
+    // Pixel 0: fully transparent (must stay zero)
+    data[0..4].copy_from_slice(&[0, 0, 0, 0]);
+    // Pixel 1: premultiplied half-alpha (~50% red, 100% green, 0% blue at alpha 128)
+    data[4..8].copy_from_slice(&[64, 128, 0, 128]);
+
+    let straight = pixmap_to_straight_rgba(&pixmap);
+    assert_eq!(&straight[0..4], &[0, 0, 0, 0]);
+    assert_eq!(straight[4], 127);
+    assert_eq!(straight[5], 255);
+    assert_eq!(straight[6], 0);
+    assert_eq!(straight[7], 128);
 }
