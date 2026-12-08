@@ -27,6 +27,83 @@ fn svg_may_need_system_fonts(data: &[u8]) -> bool {
         || contains_ascii_case_insensitive(data, b":text")
 }
 
+fn find_installed_fallback_family(db: &fontdb::Database, preferred: &[&str]) -> Option<String> {
+    for &candidate in preferred {
+        if db
+            .faces()
+            .any(|face| face.families.iter().any(|(name, _)| name == candidate))
+        {
+            return Some(candidate.to_string());
+        }
+    }
+    db.faces()
+        .find_map(|face| face.families.first().map(|(name, _)| name.clone()))
+}
+
+fn ensure_generic_family(db: &mut fontdb::Database, generic: fontdb::Family, preferred: &[&str]) {
+    let query = fontdb::Query {
+        families: &[generic],
+        ..Default::default()
+    };
+    if db.query(&query).is_some() {
+        return;
+    }
+    if let Some(fallback) = find_installed_fallback_family(db, preferred) {
+        match generic {
+            fontdb::Family::SansSerif => db.set_sans_serif_family(fallback),
+            fontdb::Family::Serif => db.set_serif_family(fallback),
+            fontdb::Family::Monospace => db.set_monospace_family(fallback),
+            _ => {}
+        }
+    }
+}
+
+fn ensure_generic_families(db: &mut fontdb::Database) {
+    if db.is_empty() {
+        return;
+    }
+    ensure_generic_family(
+        db,
+        fontdb::Family::SansSerif,
+        &[
+            "DejaVu Sans",
+            "Liberation Sans",
+            "Noto Sans",
+            "Ubuntu",
+            "FreeSans",
+            "Cantarell",
+            "Segoe UI",
+            "Arial",
+            "Helvetica",
+        ],
+    );
+    ensure_generic_family(
+        db,
+        fontdb::Family::Serif,
+        &[
+            "DejaVu Serif",
+            "Liberation Serif",
+            "Noto Serif",
+            "FreeSerif",
+            "Georgia",
+            "Times New Roman",
+        ],
+    );
+    ensure_generic_family(
+        db,
+        fontdb::Family::Monospace,
+        &[
+            "DejaVu Sans Mono",
+            "Liberation Mono",
+            "Noto Sans Mono",
+            "Ubuntu Mono",
+            "FreeMono",
+            "Consolas",
+            "Courier New",
+        ],
+    );
+}
+
 fn system_fontdb() -> Arc<fontdb::Database> {
     if let Some(db) = SYSTEM_FONTDB.get() {
         return Arc::clone(db);
@@ -92,6 +169,7 @@ impl SvgEngine {
             std::thread::spawn(|| {
                 let mut db = fontdb::Database::new();
                 db.load_system_fonts();
+                ensure_generic_families(&mut db);
                 let _ = SYSTEM_FONTDB.set(Arc::new(db));
                 let (lock, cvar) = &SYSTEM_FONTDB_READY;
                 if let Ok(mut ready) = lock.lock() {

@@ -18,6 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Relative Path & Case Navigation**: Normalized paths and empty parent directories in `AppState` so bare relative filenames and mixed Windows path casing preserve folder navigation and counters.
 - **Windows VS Code Launching**: Excluded extensionless POSIX wrapper scripts from Windows `PATH` lookups, prioritized `Code.exe` over `code.cmd`, verified target files exist before launching, and hid console windows (`CREATE_NO_WINDOW`) for `.cmd`/`.bat` editor wrappers.
 - **Settings, CLI & Drag-and-Drop Hardening**: Sanitized loaded preferences (`bg_mode`, `export_scale_preset`, `export_bg_mode`), added `--version`/`--help` flags, surfaced error toasts for missing CLI files and unsupported dropped files, and standardized repository URLs to `DoctorLestrange/SvagView`.
+- **Linux Generic Font Fallback**: Added installed fallback resolution for generic font families (`sans-serif`, `serif`, `monospace`) when `fontdb`'s primary alias is missing on Linux, and added `fonts-dejavu-core` to the Linux CI test job.
 
 ### Changed
 - Deduplicated premultiplied-to-straight RGBA conversion, cursor-anchored zoom logic, and window state persistence helpers across modules.
