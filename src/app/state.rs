@@ -47,6 +47,54 @@ fn paths_equal(a: &Path, b: &Path) -> bool {
     }
 }
 
+fn percent_decode_bytes(input: &str) -> Vec<u8> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    out
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Convert a CLI argument (plain path or `file://` URI from Linux desktop launchers) into a `PathBuf`.
+pub fn parse_launch_arg(arg: &str) -> PathBuf {
+    let trimmed = arg.trim();
+    if let Some(rest) = trimmed
+        .strip_prefix("file://")
+        .or_else(|| trimmed.strip_prefix("FILE://"))
+    {
+        let without_host = rest.strip_prefix("localhost").unwrap_or(rest);
+        let decoded_bytes = percent_decode_bytes(without_host);
+        if let Ok(mut decoded) = String::from_utf8(decoded_bytes) {
+            // Strip leading slash before Windows drive letter (e.g. "/C:/path/file.svg" -> "C:/path/file.svg")
+            let b = decoded.as_bytes();
+            if b.len() >= 3 && b[0] == b'/' && b[1].is_ascii_alphabetic() && b[2] == b':' {
+                decoded.remove(0);
+            }
+            return PathBuf::from(decoded);
+        }
+    }
+    PathBuf::from(arg)
+}
+
 impl AppState {
     pub fn set_current_file(&mut self, path: PathBuf) {
         let path = normalize_app_path(path);
@@ -106,21 +154,42 @@ impl AppState {
         self.folder_files = svg_files;
     }
 
+    fn refresh_current_folder(&mut self) -> bool {
+        let Some(cur) = self.current_path.clone() else {
+            return !self.folder_files.is_empty();
+        };
+        let Some(parent) = cur.parent() else {
+            return !self.folder_files.is_empty();
+        };
+        let dir = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        self.refresh_folder(dir, Some(&cur));
+        let cur_norm = normalize_app_path(cur);
+        self.folder_files.iter().any(|p| paths_equal(p, &cur_norm))
+    }
+
     pub fn next_file(&mut self) -> Option<PathBuf> {
-        if let Some(cur) = self.current_path.clone() {
-            if let Some(parent) = cur.parent() {
-                self.refresh_folder(parent, Some(&cur));
-            }
-        }
+        let cur_present = self.refresh_current_folder();
         if self.folder_files.is_empty() {
             return None;
         }
 
         let total = self.folder_files.len();
-        for _ in 0..total {
-            self.current_index = (self.current_index + 1) % total;
-            let candidate = &self.folder_files[self.current_index];
+        let start = if cur_present {
+            (self.current_index + 1) % total
+        } else {
+            // Current file was deleted from disk; land on the first remaining file
+            // instead of skipping index 0.
+            0
+        };
+        for offset in 0..total {
+            let idx = (start + offset) % total;
+            let candidate = &self.folder_files[idx];
             if candidate.is_file() {
+                self.current_index = idx;
                 let path = candidate.clone();
                 self.current_path = Some(path.clone());
                 self.reset_pan();
@@ -131,24 +200,26 @@ impl AppState {
     }
 
     pub fn prev_file(&mut self) -> Option<PathBuf> {
-        if let Some(cur) = self.current_path.clone() {
-            if let Some(parent) = cur.parent() {
-                self.refresh_folder(parent, Some(&cur));
-            }
-        }
+        let cur_present = self.refresh_current_folder();
         if self.folder_files.is_empty() {
             return None;
         }
 
         let total = self.folder_files.len();
-        for _ in 0..total {
+        let start = if cur_present {
             if self.current_index == 0 {
-                self.current_index = total - 1;
+                total - 1
             } else {
-                self.current_index -= 1;
+                self.current_index - 1
             }
-            let candidate = &self.folder_files[self.current_index];
+        } else {
+            total - 1
+        };
+        for offset in 0..total {
+            let idx = (start + total - offset) % total;
+            let candidate = &self.folder_files[idx];
             if candidate.is_file() {
+                self.current_index = idx;
                 let path = candidate.clone();
                 self.current_path = Some(path.clone());
                 self.reset_pan();
@@ -159,11 +230,7 @@ impl AppState {
     }
 
     pub fn first_file(&mut self) -> Option<PathBuf> {
-        if let Some(cur) = self.current_path.clone() {
-            if let Some(parent) = cur.parent() {
-                self.refresh_folder(parent, Some(&cur));
-            }
-        }
+        let _ = self.refresh_current_folder();
         if self.folder_files.is_empty() {
             return None;
         }
@@ -181,11 +248,7 @@ impl AppState {
     }
 
     pub fn last_file(&mut self) -> Option<PathBuf> {
-        if let Some(cur) = self.current_path.clone() {
-            if let Some(parent) = cur.parent() {
-                self.refresh_folder(parent, Some(&cur));
-            }
-        }
+        let _ = self.refresh_current_folder();
         if self.folder_files.is_empty() {
             return None;
         }
@@ -274,7 +337,8 @@ impl AppState {
         if self.folder_files.is_empty() {
             (0, 0)
         } else {
-            (self.current_index + 1, self.folder_files.len())
+            let clamped = self.current_index.min(self.folder_files.len() - 1);
+            (clamped + 1, self.folder_files.len())
         }
     }
 }

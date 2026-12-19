@@ -122,16 +122,52 @@ impl AppConfig {
         let Some(path) = get_config_path() else {
             return Err("Cannot determine configuration directory".to_string());
         };
+        self.save_to_path(&path)
+    }
 
+    /// Persist config atomically via a sibling temp file + rename so crashes never corrupt settings.
+    pub fn save_to_path(&self, path: &std::path::Path) -> Result<(), String> {
         if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent).map_err(|e| {
+                    format!(
+                        "Failed to create config directory '{}': {}",
+                        parent.display(),
+                        e
+                    )
+                })?;
+            }
         }
 
         let json = serde_json::to_string_pretty(self)
             .map_err(|e| format!("Serialization error: {}", e))?;
 
-        std::fs::write(&path, json)
-            .map_err(|e| format!("Failed to write config file '{}': {}", path.display(), e))?;
+        let tmp_name = format!(
+            "{}.tmp.{}",
+            path.file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| "settings.json".to_string()),
+            std::process::id()
+        );
+        let tmp_path = path.with_file_name(tmp_name);
+
+        std::fs::write(&tmp_path, json).map_err(|e| {
+            format!(
+                "Failed to write temp config file '{}': {}",
+                tmp_path.display(),
+                e
+            )
+        })?;
+
+        if let Err(rename_err) = std::fs::rename(&tmp_path, path) {
+            // Clean up temp file if atomic rename fails (e.g. restrictive filesystem)
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(format!(
+                "Failed to replace config file '{}': {}",
+                path.display(),
+                rename_err
+            ));
+        }
 
         Ok(())
     }

@@ -32,7 +32,16 @@ pub fn lanczos3_downscale(
     dst_w: u32,
     dst_h: u32,
 ) -> Vec<u8> {
-    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
+    const MAX_DIM: u32 = 16_384;
+    if src_w == 0
+        || src_h == 0
+        || dst_w == 0
+        || dst_h == 0
+        || src_w > MAX_DIM
+        || src_h > MAX_DIM
+        || dst_w > MAX_DIM
+        || dst_h > MAX_DIM
+    {
         return Vec::new();
     }
     let expected = (src_w as usize)
@@ -49,8 +58,14 @@ pub fn lanczos3_downscale(
     let scale_y = dst_h as f32 / src_h as f32;
 
     // Pass 1: Horizontal resample (src_w, src_h) -> (dst_w, src_h)
+    let Some(inter_len) = (dst_w as usize)
+        .checked_mul(src_h as usize)
+        .and_then(|px| px.checked_mul(4))
+    else {
+        return Vec::new();
+    };
     let h_weights = compute_filter_weights(src_w, dst_w, scale_x);
-    let mut intermediate = vec![0u8; (dst_w * src_h * 4) as usize];
+    let mut intermediate = vec![0u8; inter_len];
 
     for y in 0..src_h {
         let src_row_start = (y * src_w * 4) as usize;
@@ -80,8 +95,14 @@ pub fn lanczos3_downscale(
     }
 
     // Pass 2: Vertical resample (dst_w, src_h) -> (dst_w, dst_h)
+    let Some(out_len) = (dst_w as usize)
+        .checked_mul(dst_h as usize)
+        .and_then(|px| px.checked_mul(4))
+    else {
+        return Vec::new();
+    };
     let v_weights = compute_filter_weights(src_h, dst_h, scale_y);
-    let mut output = vec![0u8; (dst_w * dst_h * 4) as usize];
+    let mut output = vec![0u8; out_len];
 
     for dy in 0..dst_h {
         let (ref samples, ref weights) = v_weights[dy as usize];

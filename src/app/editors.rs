@@ -199,19 +199,25 @@ fn find_illustrator() -> Option<PathBuf> {
         let adobe_root = Path::new(r"C:\Program Files\Adobe");
         if adobe_root.is_dir() {
             if let Ok(entries) = std::fs::read_dir(adobe_root) {
-                for entry in entries.flatten() {
-                    let dir_name = entry.file_name().to_string_lossy().to_string();
-                    if dir_name.starts_with("Adobe Illustrator") {
+                let mut candidates: Vec<_> = entries
+                    .flatten()
+                    .filter_map(|entry| {
+                        let dir_name = entry.file_name().to_string_lossy().to_string();
+                        if !dir_name.starts_with("Adobe Illustrator") {
+                            return None;
+                        }
                         let candidate = entry
                             .path()
                             .join("Support Files")
                             .join("Contents")
                             .join("Windows")
                             .join("Illustrator.exe");
-                        if let Some(p) = check_path(candidate) {
-                            return Some(p);
-                        }
-                    }
+                        check_path(candidate).map(|p| (dir_name, p))
+                    })
+                    .collect();
+                candidates.sort_by(|a, b| b.0.cmp(&a.0));
+                if let Some((_, p)) = candidates.into_iter().next() {
+                    return Some(p);
                 }
             }
         }
@@ -230,21 +236,35 @@ fn find_coreldraw() -> Option<PathBuf> {
         let corel_root = Path::new(r"C:\Program Files\Corel");
         if corel_root.is_dir() {
             if let Ok(entries) = std::fs::read_dir(corel_root) {
-                for entry in entries.flatten() {
-                    let dir_name = entry.file_name().to_string_lossy().to_string();
-                    if dir_name.starts_with("CorelDRAW Graphics Suite") {
-                        let p1 = entry.path().join("Programs64").join("CorelDRW.exe");
-                        if let Some(p) = check_path(p1) {
-                            return Some(p);
-                        }
-                        // Check subdirectories like "27/Programs64/CorelDRW.exe" or "2024/Programs64/CorelDRW.exe"
-                        if let Ok(sub_entries) = std::fs::read_dir(entry.path()) {
-                            for sub in sub_entries.flatten() {
+                let mut suites: Vec<_> = entries
+                    .flatten()
+                    .filter_map(|entry| {
+                        let dir_name = entry.file_name().to_string_lossy().to_string();
+                        dir_name
+                            .starts_with("CorelDRAW Graphics Suite")
+                            .then_some((dir_name, entry.path()))
+                    })
+                    .collect();
+                suites.sort_by(|a, b| b.0.cmp(&a.0));
+
+                for (_, suite_path) in suites {
+                    let p1 = suite_path.join("Programs64").join("CorelDRW.exe");
+                    if let Some(p) = check_path(p1) {
+                        return Some(p);
+                    }
+                    // Check subdirectories like "27/Programs64/CorelDRW.exe" or "2024/Programs64/CorelDRW.exe"
+                    if let Ok(sub_entries) = std::fs::read_dir(&suite_path) {
+                        let mut subs: Vec<_> = sub_entries
+                            .flatten()
+                            .filter_map(|sub| {
+                                let name = sub.file_name().to_string_lossy().to_string();
                                 let p2 = sub.path().join("Programs64").join("CorelDRW.exe");
-                                if let Some(p) = check_path(p2) {
-                                    return Some(p);
-                                }
-                            }
+                                check_path(p2).map(|p| (name, p))
+                            })
+                            .collect();
+                        subs.sort_by(|a, b| b.0.cmp(&a.0));
+                        if let Some((_, p)) = subs.into_iter().next() {
+                            return Some(p);
                         }
                     }
                 }
@@ -256,10 +276,6 @@ fn find_coreldraw() -> Option<PathBuf> {
 }
 
 fn find_affinity() -> Option<PathBuf> {
-    if let Some(p) = find_in_path("Designer") {
-        return Some(p);
-    }
-
     #[cfg(windows)]
     {
         let candidates = [
@@ -279,14 +295,10 @@ fn find_affinity() -> Option<PathBuf> {
 fn find_vscode() -> Option<PathBuf> {
     #[cfg(windows)]
     {
-        let candidates = [
+        if let Some(p) = check_path(PathBuf::from(
             r"C:\Program Files\Microsoft VS Code\Code.exe",
-            r"C:\Program Files\Microsoft VS Code\bin\code.cmd",
-        ];
-        for c in candidates {
-            if let Some(p) = check_path(PathBuf::from(c)) {
-                return Some(p);
-            }
+        )) {
+            return Some(p);
         }
 
         if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
@@ -297,6 +309,12 @@ fn find_vscode() -> Option<PathBuf> {
             if let Some(found) = check_path(p) {
                 return Some(found);
             }
+        }
+
+        if let Some(p) = check_path(PathBuf::from(
+            r"C:\Program Files\Microsoft VS Code\bin\code.cmd",
+        )) {
+            return Some(p);
         }
     }
 

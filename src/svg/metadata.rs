@@ -35,11 +35,12 @@ impl SvgMetadata {
 
         let file_name = path
             .and_then(|p| p.file_name())
-            .and_then(|n| n.to_str())
-            .unwrap_or("Untitled.svg")
-            .to_string();
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| "Untitled.svg".to_string());
 
-        let file_path = path.and_then(|p| p.to_str()).unwrap_or("").to_string();
+        let file_path = path
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_default();
 
         let file_size_bytes = path
             .and_then(|p| std::fs::metadata(p).ok())
@@ -161,6 +162,7 @@ pub fn extract_view_box(raw_svg: &[u8]) -> Option<String> {
         if b[i..].starts_with(b"<!") {
             i += 2;
             let mut quote: Option<u8> = None;
+            let mut bracket_depth: usize = 0;
             while i < b.len() {
                 let ch = b[i];
                 i += 1;
@@ -170,7 +172,11 @@ pub fn extract_view_box(raw_svg: &[u8]) -> Option<String> {
                     }
                 } else if ch == b'"' || ch == b'\'' {
                     quote = Some(ch);
-                } else if ch == b'>' {
+                } else if ch == b'[' {
+                    bracket_depth += 1;
+                } else if ch == b']' {
+                    bracket_depth = bracket_depth.saturating_sub(1);
+                } else if ch == b'>' && bracket_depth == 0 {
                     break;
                 }
             }
@@ -256,7 +262,9 @@ pub fn extract_view_box(raw_svg: &[u8]) -> Option<String> {
         if attr_name.eq_ignore_ascii_case(b"viewbox") {
             return std::str::from_utf8(val_bytes)
                 .ok()
-                .map(|s| s.trim().to_string());
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
         }
     }
 

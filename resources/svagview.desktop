@@ -1,7 +1,7 @@
 [Desktop Entry]
 Name=SvagView
 Comment=Lightweight, ultra-fast native SVG/SVGZ vector viewer
-Exec=svagview %U
+Exec=svagview %f
 Icon=svagview
 Terminal=false
 Type=Application

@@ -191,6 +191,15 @@ impl SvgEngine {
 
     pub fn load_file<P: AsRef<Path>>(&mut self, path: P) -> Result<Arc<SvgDocument>, String> {
         let p = path.as_ref();
+        const MAX_INPUT_BYTES: u64 = 128 * 1024 * 1024;
+        let meta = std::fs::metadata(p)
+            .map_err(|e| format!("Failed to access file '{}': {}", p.display(), e))?;
+        if meta.len() > MAX_INPUT_BYTES {
+            return Err(format!(
+                "File '{}' exceeds maximum supported size (128 MB)",
+                p.display()
+            ));
+        }
         let data = std::fs::read(p)
             .map_err(|e| format!("Failed to read file '{}': {}", p.display(), e))?;
 
@@ -204,16 +213,26 @@ impl SvgEngine {
     ) -> Result<Arc<SvgDocument>, String> {
         let start = Instant::now();
 
-        // Support transparent decompression for SVGZ (gzip-compressed SVG)
+        // Support transparent decompression for SVGZ (gzip-compressed SVG) with a safety cap
+        // to protect against decompression bombs and surface explicit errors on corrupt streams.
+        const MAX_SVG_BYTES: u64 = 128 * 1024 * 1024;
         let mut final_data = raw_data;
         if final_data.starts_with(&[0x1f, 0x8b]) {
             use flate2::read::GzDecoder;
             use std::io::Read;
-            let mut decoder = GzDecoder::new(&final_data[..]);
+            let decoder = GzDecoder::new(&final_data[..]);
             let mut decompressed = Vec::new();
-            if decoder.read_to_end(&mut decompressed).is_ok() && !decompressed.is_empty() {
-                final_data = decompressed;
+            decoder
+                .take(MAX_SVG_BYTES + 1)
+                .read_to_end(&mut decompressed)
+                .map_err(|e| format!("Failed to decompress SVGZ data: {}", e))?;
+            if decompressed.len() as u64 > MAX_SVG_BYTES {
+                return Err("Decompressed SVGZ exceeds maximum supported size (128 MB)".to_string());
             }
+            if decompressed.is_empty() {
+                return Err("SVGZ file decompressed to empty data".to_string());
+            }
+            final_data = decompressed;
         }
 
         let fontdb = if svg_may_need_system_fonts(&final_data) {

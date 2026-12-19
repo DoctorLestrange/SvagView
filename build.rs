@@ -17,14 +17,9 @@ fn main() {
         let rc_content = format!("1 ICON \"{}\"\n", ico_abs);
         std::fs::write(&rc_path, rc_content).unwrap();
 
-        let rc_sdk = r"C:\Program Files (x86)\Windows Kits\10\bin\10.0.26100.0\x64\rc.exe";
-        let rc_exe = if std::path::Path::new(rc_sdk).exists() {
-            rc_sdk
-        } else {
-            "rc.exe"
-        };
+        let rc_exe = find_windows_rc_exe().unwrap_or_else(|| std::path::PathBuf::from("rc.exe"));
 
-        let status = std::process::Command::new(rc_exe)
+        let status = std::process::Command::new(&rc_exe)
             .arg("/fo")
             .arg(&res_path)
             .arg(rc_path)
@@ -40,4 +35,24 @@ fn main() {
             eprintln!("Warning: Failed to execute rc.exe: {}", e);
         }
     }
+}
+
+fn find_windows_rc_exe() -> Option<std::path::PathBuf> {
+    let kits_bin = std::path::Path::new(r"C:\Program Files (x86)\Windows Kits\10\bin");
+    if kits_bin.is_dir() {
+        let mut versions: Vec<_> = std::fs::read_dir(kits_bin)
+            .ok()?
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name().to_string_lossy().to_string();
+                let candidate = e.path().join("x64").join("rc.exe");
+                candidate.is_file().then_some((name, candidate))
+            })
+            .collect();
+        versions.sort_by(|a, b| b.0.cmp(&a.0));
+        if let Some((_, path)) = versions.into_iter().next() {
+            return Some(path);
+        }
+    }
+    None
 }
