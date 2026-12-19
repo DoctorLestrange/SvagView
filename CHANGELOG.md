@@ -5,6 +5,22 @@ All notable changes to **SvagView** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.4] - 2026-12-20
+
+### Fixed
+- **Export Dialog `RefCell` Re-Entrancy Crash**: Snapshotted the SVG tree and dialog inputs and dropped `engine`/`state` `RefCell` borrows before invoking the blocking OS Save dialog (`rfd::FileDialog::save_file`), preventing panics if resize or drag-and-drop events re-enter while the dialog is open.
+- **Maximized Window Preference Preservation**: Guarded `capture_window_state` during Windows deferred `AfterRendering` startup maximization so early `canvas_resized` events cannot overwrite `window_maximized = true` before the window maximizes.
+- **SVGZ Decompression Safety & Errors**: Capped `.svgz` decompression at 128 MB (and checked input file size in `load_file`) to guard against gzip bombs, and surfaced explicit decompression errors instead of passing corrupt binary bytes to `usvg`.
+- **Desktop Launcher & `file://` URI Support**: Changed `svagview.desktop` to `Exec=svagview %f` and added percent-decoded `file://` URI parsing (`parse_launch_arg`) for Linux file managers and Windows drive URIs.
+- **Dialog Layout & Shortcut Polish**: Widened Export PNG (`490px`) and Settings (`550px`) dialogs with word wrapping for wider Linux fonts, guarded single-key `F`/`B`/`T` shortcuts against `Ctrl`/`Alt` modifiers, disabled the zoom percentage `TouchArea` when no document is loaded, and appended `.png` automatically when saving without an extension.
+- **Deleted-File Navigation, Atomic Config Save & Metadata Edge Cases**: Fixed `AppState::next_file` skipping index `0` when the active file is deleted, deduplicated folder-refresh logic, switched `AppConfig::save` to atomic temp-file + rename writes, preserved non-UTF-8 file names/paths via `to_string_lossy()`, handled `<!DOCTYPE [...]>` internal subsets and empty `viewBox` attributes in `extract_view_box`, and guarded `lanczos3_downscale` with a `16384px` dimension cap and `checked_mul`.
+- **Editor & Build Script Hardening**: Sorted Adobe Illustrator and CorelDRAW version directories descending, removed the ambiguous `PATH` lookup for `Designer` (which could match Qt Designer), preferred `%LOCALAPPDATA%` `Code.exe` over `code.cmd`, and discovered the newest Windows SDK `rc.exe` dynamically in `build.rs`.
+- **Large SVG Clipboard Fallback**: Automatically falls back to `1x` scale when copying SVGs whose `2x` dimensions would exceed the `16384px` raster limit.
+
+### Changed
+- Expanded `tests/svg_tests.rs` to 24 automated tests covering `parse_launch_arg`, deleted-file navigation, corrupt SVGZ rejection, atomic config persistence, `extract_view_box` DTD/empty-value edge cases, and `lanczos3_downscale` overflow safety.
+- Updated `Cargo.toml`, `Cargo.lock`, Inno Setup metadata, UI version fallback, documentation, issue template, and GitHub Release workflow for `v0.1.4`.
+
 ## [0.1.3] - 2026-12-09
 
 ### Performance
