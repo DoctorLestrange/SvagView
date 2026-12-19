@@ -119,7 +119,7 @@ export component MainWindow inherits Window {
     preferred-height: 820px;
     background: root.is_light_mode ? #f4f4f6 : #161619;
 
-    in-out property <string> app_version: "0.1.3";
+    in-out property <string> app_version: "0.1.4";
     in-out property <image> app_icon: @image-url("../resources/SvagView_Logo_Icon.svg");
     in-out property <image> viewport_image;
     in-out property <image> banner_image;
@@ -293,7 +293,7 @@ export component MainWindow inherits Window {
                 root.zoom_out_clicked();
                 return accept;
             }
-            if (event.text == "0" || (event.modifiers.control && event.text == "0") || event.text == "f" || event.text == "F") {
+            if (event.text == "0" || (event.modifiers.control && event.text == "0") || ((event.text == "f" || event.text == "F") && !event.modifiers.control && !event.modifiers.alt)) {
                 root.zoom_fit_clicked();
                 return accept;
             }
@@ -301,11 +301,11 @@ export component MainWindow inherits Window {
                 root.zoom_100_clicked();
                 return accept;
             }
-            if (event.text == "b" || event.text == "B") {
+            if ((event.text == "b" || event.text == "B") && !event.modifiers.control && !event.modifiers.alt) {
                 root.cycle_bg_mode();
                 return accept;
             }
-            if (event.text == "t" || event.text == "T") {
+            if ((event.text == "t" || event.text == "T") && !event.modifiers.control && !event.modifiers.alt) {
                 root.toggle_theme();
                 return accept;
             }
@@ -744,6 +744,8 @@ export component MainWindow inherits Window {
                         border-color: root.is_light_mode ? #d6d6dc : #36363e;
 
                         ta_z := TouchArea {
+                            enabled: root.has_document;
+                            mouse-cursor: root.has_document ? pointer : default;
                             clicked => { root.zoom_100_clicked(); }
                         }
 
@@ -833,8 +835,8 @@ export component MainWindow inherits Window {
         }
 
         Rectangle {
-            width: 520px;
-            height: 480px;
+            width: 550px;
+            height: 490px;
             background: root.is_light_mode ? #ffffff : #202025;
             border-radius: 12px;
             border-width: 1px;
@@ -982,16 +984,19 @@ export component MainWindow inherits Window {
                         text: "• Engine: Rust + resvg 0.50 + tiny-skia + usvg (Pure Vector Pipeline)";
                         color: root.is_light_mode ? #52525b : #8e8e98;
                         font-size: 12px;
+                        wrap: word-wrap;
                     }
                     Text {
                         text: "• System Fonts: Loaded and cached via fontdb (Segoe UI, Arial, Ubuntu)";
                         color: root.is_light_mode ? #52525b : #8e8e98;
                         font-size: 12px;
+                        wrap: word-wrap;
                     }
                     Text {
                         text: "• Precision: Sub-pixel anti-aliased direct-to-viewport rasterization";
                         color: root.is_light_mode ? #52525b : #8e8e98;
                         font-size: 12px;
+                        wrap: word-wrap;
                     }
                 }
 
@@ -1176,7 +1181,7 @@ export component MainWindow inherits Window {
         }
 
         Rectangle {
-            width: 440px;
+            width: 490px;
             height: 330px;
             background: root.is_light_mode ? #ffffff : #202025;
             border-radius: 12px;

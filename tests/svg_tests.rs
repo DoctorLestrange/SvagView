@@ -1,9 +1,9 @@
 use std::path::Path;
-use svagview::app::{detect_editors, AppConfig, AppState};
+use svagview::app::{detect_editors, state::parse_launch_arg, AppConfig, AppState};
 use svagview::svg::{
-    decode_ico_to_slint_image, downscale_png_to_rgba, export_png, metadata::extract_view_box,
-    pixmap_to_straight_rgba, ExportBackground, ExportOptions, RenderBackground, SvgEngine,
-    ViewportParams,
+    decode_ico_to_slint_image, downscale_png_to_rgba, export_png, lanczos::lanczos3_downscale,
+    metadata::extract_view_box, pixmap_to_straight_rgba, ExportBackground, ExportOptions,
+    RenderBackground, SvgEngine, ViewportParams,
 };
 
 #[test]
@@ -613,4 +613,125 @@ fn test_pixmap_to_straight_rgba_unpremultiplies() {
     assert_eq!(straight[5], 255);
     assert_eq!(straight[6], 0);
     assert_eq!(straight[7], 128);
+}
+
+#[test]
+fn test_extract_view_box_doctype_subset_and_empty_value() {
+    // Internal DTD subset with '>' and fake '<svg' must be skipped cleanly
+    let dtd_svg = br#"<!DOCTYPE svg [
+        <!ELEMENT svg ANY>
+        <!-- <svg viewBox="0 0 99 99"> -->
+    ]>
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 80"></svg>"#;
+    assert_eq!(extract_view_box(dtd_svg).as_deref(), Some("0 0 120 80"));
+
+    // Empty/whitespace-only viewBox should return None so metadata falls back to dimensions
+    let empty_vb = br#"<svg viewBox="   " width="64" height="32"></svg>"#;
+    assert_eq!(extract_view_box(empty_vb), None);
+}
+
+#[test]
+fn test_parse_launch_arg_paths_and_file_uris() {
+    assert_eq!(
+        parse_launch_arg("icons/logo.svg"),
+        std::path::PathBuf::from("icons/logo.svg")
+    );
+    assert_eq!(
+        parse_launch_arg("file:///home/user/My%20Icon.svg"),
+        std::path::PathBuf::from("/home/user/My Icon.svg")
+    );
+    assert_eq!(
+        parse_launch_arg("file://localhost/tmp/caf%C3%A9.svgz"),
+        std::path::PathBuf::from("/tmp/café.svgz")
+    );
+    assert_eq!(
+        parse_launch_arg("file:///C:/Users/Test/my%20logo.svg"),
+        std::path::PathBuf::from("C:/Users/Test/my logo.svg")
+    );
+}
+
+#[test]
+fn test_app_state_next_file_after_active_deleted() {
+    let dir = std::env::temp_dir().join(format!("svagview_del_nav_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"></svg>"#;
+    let f_a = dir.join("a.svg");
+    let f_b = dir.join("b.svg");
+    let f_c = dir.join("c.svg");
+    std::fs::write(&f_a, svg).unwrap();
+    std::fs::write(&f_b, svg).unwrap();
+    std::fs::write(&f_c, svg).unwrap();
+
+    let mut state = AppState::default();
+    state.set_current_file(f_b.clone());
+    assert_eq!(state.current_file_info(), (2, 3));
+
+    // Delete active file; next_file must land on index 0 (a.svg), not skip it
+    std::fs::remove_file(&f_b).unwrap();
+    let next = state
+        .next_file()
+        .expect("Should navigate to remaining file");
+    assert_eq!(next.file_name().and_then(|n| n.to_str()), Some("a.svg"));
+    assert_eq!(state.current_file_info(), (1, 2));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_corrupt_svgz_returns_explicit_decompression_error() {
+    let mut engine = SvgEngine::new();
+    let corrupt_gz = vec![0x1f, 0x8b, 0x08, 0x00, 0xde, 0xad, 0xbe, 0xef];
+    let err = engine
+        .load_data(corrupt_gz, None)
+        .err()
+        .expect("Corrupt SVGZ must fail");
+    assert!(
+        err.contains("decompress SVGZ"),
+        "Expected explicit SVGZ decompression error, got: {}",
+        err
+    );
+}
+
+#[test]
+fn test_app_config_atomic_save_roundtrip() {
+    let dir = std::env::temp_dir().join(format!("svagview_cfg_atomic_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let cfg_path = dir.join("nested").join("settings.json");
+
+    let cfg = AppConfig {
+        is_light_mode: false,
+        bg_mode: 2,
+        export_scale_preset: 4,
+        export_bg_mode: 1,
+        window_maximized: true,
+        window_x: Some(150),
+        window_y: Some(120),
+        window_width: Some(1280),
+        window_height: Some(800),
+    };
+
+    cfg.save_to_path(&cfg_path).expect("Atomic save failed");
+    assert!(cfg_path.is_file());
+
+    // Ensure no leftover temp file remains in the directory
+    let entries: Vec<_> = std::fs::read_dir(cfg_path.parent().unwrap())
+        .unwrap()
+        .flatten()
+        .collect();
+    assert_eq!(entries.len(), 1);
+
+    let loaded: AppConfig =
+        serde_json::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+    assert_eq!(loaded, cfg);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_lanczos3_downscale_overflow_guard() {
+    let dummy = [0u8; 4];
+    assert!(lanczos3_downscale(&dummy, 1, 1, u32::MAX, u32::MAX).is_empty());
+    assert!(lanczos3_downscale(&dummy, 0, 1, 1, 1).is_empty());
 }

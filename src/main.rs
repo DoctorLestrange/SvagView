@@ -5,12 +5,13 @@ mod svg;
 
 use app::{
     copy_image_to_clipboard, copy_text_to_clipboard, detect_editors, open_in_editor,
-    open_in_system_default, AppConfig, AppState, BackgroundStyle,
+    open_in_system_default, state::parse_launch_arg, AppConfig, AppState, BackgroundStyle,
 };
 use slint::{ComponentHandle, ModelRc, Rgba8Pixel, SharedPixelBuffer, SharedString, VecModel};
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::Arc;
 use svg::{
     export_png, ExportBackground, ExportOptions, RenderBackground, SvgEngine, ViewportParams,
 };
@@ -96,9 +97,21 @@ fn is_hwnd_zoomed(hwnd: isize) -> bool {
     hwnd != 0 && unsafe { IsZoomed(hwnd) != 0 }
 }
 
+fn safe_scale_factor(win: &MainWindow) -> f32 {
+    let sf = win.window().scale_factor();
+    if sf.is_finite() && sf > 0.0 {
+        sf
+    } else {
+        1.0
+    }
+}
+
 /// Capture current window maximized state and, when in normal windowed mode,
 /// update the stored window position and size in memory.
-fn capture_window_state(win: &MainWindow, cfg: &mut AppConfig) {
+fn capture_window_state(win: &MainWindow, cfg: &mut AppConfig, pending_initial_maximize: bool) {
+    if pending_initial_maximize {
+        return;
+    }
     let w = win.window();
     #[cfg(windows)]
     let os_zoomed = is_hwnd_zoomed(find_current_thread_svagview_hwnd());
@@ -117,10 +130,14 @@ fn capture_window_state(win: &MainWindow, cfg: &mut AppConfig) {
 }
 
 /// Capture current window state, sanitize preferences, and persist config to disk.
-fn save_config_with_window(win: &MainWindow, config: &RefCell<AppConfig>) {
+fn save_config_with_window(
+    win: &MainWindow,
+    config: &RefCell<AppConfig>,
+    pending_initial_maximize: bool,
+) {
     let mut cfg = config.borrow_mut();
     cfg.sanitize();
-    capture_window_state(win, &mut cfg);
+    capture_window_state(win, &mut cfg, pending_initial_maximize);
     let _ = cfg.save();
 }
 
@@ -230,7 +247,7 @@ fn main() -> Result<(), slint::PlatformError> {
             return Ok(());
         }
     }
-    let launch_file = args.get(1).map(PathBuf::from);
+    let launch_file = args.get(1).map(|a| parse_launch_arg(a));
 
     // Start slow background tasks (6k+ font indexing, editor path scan, and banner downscale)
     // in parallel with MainWindow initialization so launch is not blocked on I/O or CPU work.
@@ -292,6 +309,7 @@ fn main() -> Result<(), slint::PlatformError> {
             .window()
             .set_position(slint::PhysicalPosition::new(x, y));
     }
+    let pending_initial_maximize = Rc::new(Cell::new(false));
     if initial_cfg.window_maximized {
         #[cfg(not(windows))]
         window.window().set_maximized(true);
@@ -301,8 +319,10 @@ fn main() -> Result<(), slint::PlatformError> {
         // first frame is ready. Instead, maximize with SW_SHOWMAXIMIZED once the first frame finishes.
         #[cfg(windows)]
         {
+            pending_initial_maximize.set(true);
             let applied = Cell::new(false);
             let window_weak = window.as_weak();
+            let pending_flag = Rc::clone(&pending_initial_maximize);
             if window
                 .window()
                 .set_rendering_notifier(move |state, _api| {
@@ -310,6 +330,7 @@ fn main() -> Result<(), slint::PlatformError> {
                         applied.set(true);
                         let hwnd = find_current_thread_svagview_hwnd();
                         show_hwnd_maximized(hwnd);
+                        pending_flag.set(false);
                         if let Some(win) = window_weak.upgrade() {
                             win.window().request_redraw();
                         }
@@ -317,13 +338,14 @@ fn main() -> Result<(), slint::PlatformError> {
                 })
                 .is_err()
             {
+                pending_initial_maximize.set(false);
                 window.window().set_maximized(true);
             }
         }
     }
 
     // Initialize crisp window/UI app icon and opening banner (avoiding redundant re-scales)
-    let scale_factor = window.window().scale_factor();
+    let scale_factor = safe_scale_factor(&window);
     let icon_target_px = ((64.0 * scale_factor).round() as u32).clamp(64, 256);
     if let Some(app_icon) = svg::decode_ico_to_slint_image(APP_ICO_BYTES, icon_target_px) {
         window.set_app_icon(app_icon);
@@ -414,14 +436,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 return;
             }
 
-            let scale_factor = {
-                let sf = win.window().scale_factor();
-                if sf.is_finite() && sf > 0.0 {
-                    sf
-                } else {
-                    1.0
-                }
-            };
+            let scale_factor = safe_scale_factor(&win);
             let pix_w = (canvas_w * scale_factor).round() as u32;
             let pix_h = (canvas_h * scale_factor).round() as u32;
 
@@ -508,7 +523,12 @@ fn main() -> Result<(), slint::PlatformError> {
                     st.set_current_file(path.clone());
 
                     win.set_file_name(SharedString::from(&doc.metadata.file_name));
-                    win.set_file_path(SharedString::from(&doc.metadata.file_path));
+                    let normalized_display_path = st
+                        .current_path
+                        .as_ref()
+                        .map(|p| p.to_string_lossy().to_string())
+                        .unwrap_or_else(|| doc.metadata.file_path.clone());
+                    win.set_file_path(SharedString::from(normalized_display_path));
                     win.set_dimensions_text(SharedString::from(format!(
                         "{:.0} × {:.0} px",
                         doc.metadata.width, doc.metadata.height
@@ -530,13 +550,15 @@ fn main() -> Result<(), slint::PlatformError> {
                         win.set_folder_counter(SharedString::from(""));
                     }
 
-                    win.set_meta_paths(doc.metadata.path_count as i32);
-                    win.set_meta_groups(doc.metadata.group_count as i32);
-                    win.set_meta_texts(doc.metadata.text_count as i32);
-                    win.set_meta_gradients(doc.metadata.gradient_count as i32);
-                    win.set_meta_clips(doc.metadata.clip_path_count as i32);
-                    win.set_meta_masks(doc.metadata.mask_count as i32);
-                    win.set_meta_filters(doc.metadata.filter_count as i32);
+                    win.set_meta_paths(doc.metadata.path_count.min(i32::MAX as usize) as i32);
+                    win.set_meta_groups(doc.metadata.group_count.min(i32::MAX as usize) as i32);
+                    win.set_meta_texts(doc.metadata.text_count.min(i32::MAX as usize) as i32);
+                    win.set_meta_gradients(
+                        doc.metadata.gradient_count.min(i32::MAX as usize) as i32
+                    );
+                    win.set_meta_clips(doc.metadata.clip_path_count.min(i32::MAX as usize) as i32);
+                    win.set_meta_masks(doc.metadata.mask_count.min(i32::MAX as usize) as i32);
+                    win.set_meta_filters(doc.metadata.filter_count.min(i32::MAX as usize) as i32);
 
                     // Update export dimensions display
                     let preset = win.get_export_scale_preset();
@@ -684,6 +706,7 @@ fn main() -> Result<(), slint::PlatformError> {
         let window_weak = window.as_weak();
         let engine = Rc::clone(&engine);
         let config = Rc::clone(&config);
+        let pending_max = Rc::clone(&pending_initial_maximize);
         window.on_export_scale_changed(move |preset| {
             let Some(win) = window_weak.upgrade() else {
                 return;
@@ -692,7 +715,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 let mut cfg = config.borrow_mut();
                 cfg.export_scale_preset = u8::try_from(preset).unwrap_or(1);
             }
-            save_config_with_window(&win, &config);
+            save_config_with_window(&win, &config, pending_max.get());
             let eng = engine.borrow();
             if let Some(doc) = eng.current_document() {
                 win.set_export_dimensions_text(format_export_dimensions(
@@ -726,8 +749,15 @@ fn main() -> Result<(), slint::PlatformError> {
         window.on_copy_image_clicked(move || {
             let eng = engine.borrow();
             if let Some(doc) = eng.current_document() {
+                let copy_scale = if doc.metadata.width * 2.0 <= 16384.0
+                    && doc.metadata.height * 2.0 <= 16384.0
+                {
+                    2.0
+                } else {
+                    1.0
+                };
                 let opt = ExportOptions {
-                    scale: 2.0,
+                    scale: copy_scale,
                     custom_width: None,
                     custom_height: None,
                     background: ExportBackground::Transparent,
@@ -789,6 +819,7 @@ fn main() -> Result<(), slint::PlatformError> {
         let state = Rc::clone(&state);
         let config = Rc::clone(&config);
         let show_toast = show_toast.clone();
+        let pending_max = Rc::clone(&pending_initial_maximize);
         window.on_export_png_action(move |scale_preset, bg_mode| {
             {
                 let mut cfg = config.borrow_mut();
@@ -796,17 +827,35 @@ fn main() -> Result<(), slint::PlatformError> {
                 cfg.export_bg_mode = u8::try_from(bg_mode).unwrap_or(0);
             }
             if let Some(win) = window_weak.upgrade() {
-                save_config_with_window(&win, &config);
+                save_config_with_window(&win, &config, pending_max.get());
             } else {
                 let mut cfg = config.borrow_mut();
                 cfg.sanitize();
                 let _ = cfg.save();
             }
 
-            let eng = engine.borrow();
-            let st = state.borrow();
-            let Some(doc) = eng.current_document() else {
-                return;
+            // Snapshot the document tree and dialog inputs, then drop all RefCell borrows
+            // BEFORE opening the blocking OS Save dialog (which pumps a nested event loop
+            // and could otherwise re-enter resize/drop handlers and panic on RefCell borrow).
+            let (doc_tree, default_name, export_dir) = {
+                let eng = engine.borrow();
+                let st = state.borrow();
+                let Some(doc) = eng.current_document() else {
+                    return;
+                };
+                let stem = doc
+                    .path
+                    .as_ref()
+                    .and_then(|p| p.file_stem())
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "export".to_string());
+                let dir = st
+                    .current_path
+                    .as_ref()
+                    .and_then(|p| p.parent())
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .map(std::path::Path::to_path_buf);
+                (Arc::clone(&doc.tree), stem, dir)
             };
 
             let scale = scale_preset_to_f32(scale_preset);
@@ -824,13 +873,6 @@ fn main() -> Result<(), slint::PlatformError> {
                 background: bg,
             };
 
-            let default_name = doc
-                .path
-                .as_ref()
-                .and_then(|p| p.file_stem())
-                .and_then(|s| s.to_str())
-                .unwrap_or("export");
-
             let suggested_file_name = format!("{}_{}x.png", default_name, scale as u32);
 
             let mut dialog = rfd::FileDialog::new()
@@ -838,14 +880,15 @@ fn main() -> Result<(), slint::PlatformError> {
                 .set_title("Export SVG as PNG")
                 .set_file_name(&suggested_file_name);
 
-            if let Some(p) = &st.current_path {
-                if let Some(parent) = p.parent() {
-                    dialog = dialog.set_directory(parent);
-                }
+            if let Some(dir) = export_dir {
+                dialog = dialog.set_directory(dir);
             }
 
-            if let Some(save_path) = dialog.save_file() {
-                match export_png(&doc.tree, &save_path, &opt) {
+            if let Some(mut save_path) = dialog.save_file() {
+                if save_path.extension().is_none() {
+                    save_path.set_extension("png");
+                }
+                match export_png(&doc_tree, &save_path, &opt) {
                     Ok(()) => {
                         let name = save_path
                             .file_name()
@@ -899,6 +942,7 @@ fn main() -> Result<(), slint::PlatformError> {
         let state = Rc::clone(&state);
         let config = Rc::clone(&config);
         let update_view = update_view.clone();
+        let pending_max = Rc::clone(&pending_initial_maximize);
         window.on_set_bg_mode(move |mode| {
             let Some(win) = window_weak.upgrade() else {
                 return;
@@ -915,7 +959,7 @@ fn main() -> Result<(), slint::PlatformError> {
             drop(st);
 
             config.borrow_mut().bg_mode = normalized_mode as u8;
-            save_config_with_window(&win, &config);
+            save_config_with_window(&win, &config, pending_max.get());
 
             update_view();
         });
@@ -927,6 +971,7 @@ fn main() -> Result<(), slint::PlatformError> {
         let state = Rc::clone(&state);
         let config = Rc::clone(&config);
         let update_view = update_view.clone();
+        let pending_max = Rc::clone(&pending_initial_maximize);
         window.on_cycle_bg_mode(move || {
             let Some(win) = window_weak.upgrade() else {
                 return;
@@ -943,7 +988,7 @@ fn main() -> Result<(), slint::PlatformError> {
             drop(st);
 
             config.borrow_mut().bg_mode = next_mode.1 as u8;
-            save_config_with_window(&win, &config);
+            save_config_with_window(&win, &config, pending_max.get());
 
             update_view();
         });
@@ -954,6 +999,7 @@ fn main() -> Result<(), slint::PlatformError> {
         let window_weak = window.as_weak();
         let config = Rc::clone(&config);
         let update_view = update_view.clone();
+        let pending_max = Rc::clone(&pending_initial_maximize);
         window.on_toggle_theme(move || {
             let Some(win) = window_weak.upgrade() else {
                 return;
@@ -963,7 +1009,7 @@ fn main() -> Result<(), slint::PlatformError> {
             win.set_is_light_mode(new_mode);
 
             config.borrow_mut().is_light_mode = new_mode;
-            save_config_with_window(&win, &config);
+            save_config_with_window(&win, &config, pending_max.get());
 
             update_view();
         });
@@ -1085,15 +1131,16 @@ fn main() -> Result<(), slint::PlatformError> {
         let window_weak = window.as_weak();
         let config = Rc::clone(&config);
         let last_banner_target_w = Rc::clone(&last_banner_target_w);
+        let pending_max = Rc::clone(&pending_initial_maximize);
         window.on_canvas_resized(move || {
             let Some(win) = window_weak.upgrade() else {
                 return;
             };
-            capture_window_state(&win, &mut config.borrow_mut());
+            capture_window_state(&win, &mut config.borrow_mut(), pending_max.get());
             if win.get_has_document() {
                 update_view();
             } else {
-                let sf = win.window().scale_factor();
+                let sf = safe_scale_factor(&win);
                 let tw = (500.0 * sf).round() as u32;
                 if tw != last_banner_target_w.get() {
                     let th = ((tw as f32) * (794.0 / 3290.0)).round() as u32;
@@ -1208,12 +1255,13 @@ fn main() -> Result<(), slint::PlatformError> {
     {
         let window_weak = window.as_weak();
         let config = Rc::clone(&config);
+        let pending_max = Rc::clone(&pending_initial_maximize);
         geometry_tracker_timer.start(
             slint::TimerMode::Repeated,
             std::time::Duration::from_millis(250),
             move || {
                 if let Some(win) = window_weak.upgrade() {
-                    capture_window_state(&win, &mut config.borrow_mut());
+                    capture_window_state(&win, &mut config.borrow_mut(), pending_max.get());
                 }
             },
         );
@@ -1223,10 +1271,11 @@ fn main() -> Result<(), slint::PlatformError> {
     {
         let window_weak = window.as_weak();
         let config = Rc::clone(&config);
+        let pending_max = Rc::clone(&pending_initial_maximize);
         window.window().on_close_requested(move || {
             if let Some(win) = window_weak.upgrade() {
                 let mut cfg = config.borrow_mut();
-                capture_window_state(&win, &mut cfg);
+                capture_window_state(&win, &mut cfg, pending_max.get());
                 let _ = cfg.save();
             }
             slint::CloseRequestResponse::HideWindow
