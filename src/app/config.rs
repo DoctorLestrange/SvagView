@@ -65,20 +65,26 @@ pub fn get_config_path() -> Option<PathBuf> {
     #[cfg(windows)]
     {
         if let Ok(app_data) = std::env::var("APPDATA") {
-            let dir = PathBuf::from(app_data).join("SvagView");
-            return Some(dir.join("settings.json"));
+            if !app_data.is_empty() {
+                let dir = PathBuf::from(app_data).join("SvagView");
+                return Some(dir.join("settings.json"));
+            }
         }
     }
 
     #[cfg(unix)]
     {
         if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
-            let dir = PathBuf::from(xdg).join("svagview");
-            return Some(dir.join("settings.json"));
+            let xdg_path = std::path::Path::new(&xdg);
+            if !xdg.is_empty() && xdg_path.is_absolute() {
+                return Some(xdg_path.join("svagview").join("settings.json"));
+            }
         }
         if let Ok(home) = std::env::var("HOME") {
-            let dir = PathBuf::from(home).join(".config").join("svagview");
-            return Some(dir.join("settings.json"));
+            if !home.is_empty() {
+                let dir = PathBuf::from(home).join(".config").join("svagview");
+                return Some(dir.join("settings.json"));
+            }
         }
     }
 

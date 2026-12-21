@@ -114,11 +114,38 @@ pub fn export_png<P: AsRef<Path>>(
         .map_err(|e| format!("Failed to encode PNG: {:?}", e))?;
 
     let path = dest_path.as_ref();
-    let mut file = File::create(path)
-        .map_err(|e| format!("Failed to create file '{}': {}", path.display(), e))?;
+    let tmp_name = format!(
+        ".{}.tmp.{}",
+        path.file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| "export.png".to_string()),
+        std::process::id()
+    );
+    let tmp_path = path.with_file_name(tmp_name);
 
-    file.write_all(&png_bytes)
-        .map_err(|e| format!("Failed to write PNG data: {}", e))?;
+    let write_res = (|| -> Result<(), String> {
+        let mut file = File::create(&tmp_path)
+            .map_err(|e| format!("Failed to create file '{}': {}", path.display(), e))?;
+        file.write_all(&png_bytes)
+            .map_err(|e| format!("Failed to write PNG data: {}", e))?;
+        file.flush()
+            .map_err(|e| format!("Failed to flush PNG data: {}", e))?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    if let Err(rename_err) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!(
+            "Failed to save PNG file '{}': {}",
+            path.display(),
+            rename_err
+        ));
+    }
 
     Ok(())
 }

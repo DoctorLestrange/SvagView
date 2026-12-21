@@ -1,8 +1,8 @@
 [package]
 name = "svagview"
-version = "0.1.4"
+version = "0.2.0"
 edition = "2021"
-rust-version = "1.85.0"
+rust-version = "1.95"
 description = "Lightweight, ultra-fast native SVG/SVGZ viewer and export tool built with Rust, Slint, and resvg"
 authors = ["SvagView Contributors"]
 readme = "README.md"
@@ -12,7 +12,13 @@ keywords = ["svg", "svgz", "viewer", "vector-graphics", "slint"]
 categories = ["command-line-utilities", "graphics", "gui", "visualization"]
 
 [dependencies]
-slint = "1.9"
+slint = { version = "1.9", default-features = false, features = [
+    "std",
+    "backend-winit",
+    "renderer-software",
+    "accessibility",
+    "compat-1-2",
+] }
 resvg = "0.50"
 tiny-skia = "0.12"
 usvg = "0.50"

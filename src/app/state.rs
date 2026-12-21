@@ -123,23 +123,18 @@ impl AppState {
         if let Ok(entries) = std::fs::read_dir(dir) {
             for entry in entries.flatten() {
                 let p = entry.path();
-                if p.is_file() {
-                    if let Some(ext) = p.extension().and_then(|e| e.to_str()) {
-                        let ext_lower = ext.to_lowercase();
-                        if ext_lower == "svg" || ext_lower == "svgz" {
-                            svg_files.push(normalize_app_path(p));
-                        }
-                    }
+                if p.is_file()
+                    && p.extension().and_then(|e| e.to_str()).is_some_and(|ext| {
+                        ext.eq_ignore_ascii_case("svg") || ext.eq_ignore_ascii_case("svgz")
+                    })
+                {
+                    svg_files.push(normalize_app_path(p));
                 }
             }
         }
 
-        // Sort alphabetically case-insensitively
-        svg_files.sort_by(|a, b| {
-            a.to_string_lossy()
-                .to_lowercase()
-                .cmp(&b.to_string_lossy().to_lowercase())
-        });
+        // Sort alphabetically case-insensitively with cached keys to avoid O(N log N) allocations
+        svg_files.sort_by_cached_key(|a| a.to_string_lossy().to_lowercase());
 
         if let Some(t) = target {
             let t_norm = normalize_app_path(t.to_path_buf());

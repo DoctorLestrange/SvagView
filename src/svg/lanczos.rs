@@ -5,6 +5,7 @@
 
 use slint::{Image, Rgba8Pixel, SharedPixelBuffer};
 
+#[allow(dead_code)]
 fn sinc(x: f32) -> f32 {
     let ax = x.abs();
     if ax < 1e-5 {
@@ -15,6 +16,7 @@ fn sinc(x: f32) -> f32 {
     }
 }
 
+#[allow(dead_code)]
 fn lanczos3(x: f32) -> f32 {
     let ax = x.abs();
     if ax < 3.0 {
@@ -25,6 +27,7 @@ fn lanczos3(x: f32) -> f32 {
 }
 
 /// Downscale an RGBA image from (src_w, src_h) to (dst_w, dst_h) using 2-pass separable Lanczos3.
+#[allow(dead_code)]
 pub fn lanczos3_downscale(
     src_pixels: &[u8],
     src_w: u32,
@@ -133,6 +136,7 @@ pub fn lanczos3_downscale(
     output
 }
 
+#[allow(dead_code)]
 fn compute_filter_weights(src_len: u32, dst_len: u32, scale: f32) -> Vec<(Vec<usize>, Vec<f32>)> {
     let mut result = Vec::with_capacity(dst_len as usize);
     let (filter_scale, radius) = if scale < 1.0 {
@@ -197,7 +201,17 @@ pub fn pixmap_to_straight_rgba(pixmap: &resvg::tiny_skia::Pixmap) -> Vec<u8> {
     straight_rgba
 }
 
+/// Decode a PNG byte slice directly into a `slint::Image` without resampling.
+pub fn decode_png_to_slint_image(png_bytes: &[u8]) -> Option<Image> {
+    let pixmap = resvg::tiny_skia::Pixmap::decode_png(png_bytes).ok()?;
+    let rgba = pixmap_to_straight_rgba(&pixmap);
+    let pixel_buffer =
+        SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(&rgba, pixmap.width(), pixmap.height());
+    Some(Image::from_rgba8(pixel_buffer))
+}
+
 /// Decode a PNG byte slice and Lanczos3-downscale into a straight-alpha RGBA buffer (`Send`-safe).
+#[allow(dead_code)]
 pub fn downscale_png_to_rgba(png_bytes: &[u8], target_w: u32, target_h: u32) -> Option<Vec<u8>> {
     let pixmap = resvg::tiny_skia::Pixmap::decode_png(png_bytes).ok()?;
     let src_w = pixmap.width();
@@ -208,7 +222,7 @@ pub fn downscale_png_to_rgba(png_bytes: &[u8], target_w: u32, target_h: u32) -> 
     if downscaled.is_empty() {
         return None;
     }
-    for px in downscaled.chunks_exact_mut(4) {
+    for px in downscaled.as_chunks_mut::<4>().0 {
         let a = px[3];
         if a == 0 {
             px[0] = 0;
@@ -225,6 +239,7 @@ pub fn downscale_png_to_rgba(png_bytes: &[u8], target_w: u32, target_h: u32) -> 
 }
 
 /// Helper: Load and Lanczos3-downscale an image into a slint::Image
+#[allow(dead_code)]
 pub fn create_lanczos_scaled_image(
     png_bytes: &[u8],
     target_w: u32,
@@ -319,14 +334,8 @@ pub fn decode_ico_to_slint_image(ico_bytes: &[u8], target_size: u32) -> Option<I
     for entry in entries {
         let payload = &ico_bytes[entry.offset..entry.offset + entry.size];
         if payload.starts_with(b"\x89PNG\r\n\x1a\n") {
-            if let Ok(pixmap) = resvg::tiny_skia::Pixmap::decode_png(payload) {
-                let rgba = pixmap_to_straight_rgba(&pixmap);
-                let pixel_buffer = SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(
-                    &rgba,
-                    pixmap.width(),
-                    pixmap.height(),
-                );
-                return Some(Image::from_rgba8(pixel_buffer));
+            if let Some(img) = decode_png_to_slint_image(payload) {
+                return Some(img);
             }
             continue;
         }
@@ -359,6 +368,9 @@ pub fn decode_ico_to_slint_image(ico_bytes: &[u8], target_size: u32) -> Option<I
             entry.w
         };
         let height = entry.h;
+        if width == 0 || height == 0 {
+            continue;
+        }
         let pixel_bytes_needed = (width as usize)
             .checked_mul(height as usize)
             .and_then(|px| px.checked_mul(4));
@@ -383,7 +395,7 @@ pub fn decode_ico_to_slint_image(ico_bytes: &[u8], target_size: u32) -> Option<I
                 dst_y
             };
             let row = &pixels[src_y * row_bytes..(src_y + 1) * row_bytes];
-            for bgra in row.chunks_exact(4) {
+            for bgra in row.as_chunks::<4>().0 {
                 rgba.extend_from_slice(&[bgra[2], bgra[1], bgra[0], bgra[3]]);
             }
         }

@@ -53,6 +53,8 @@ fn ensure_generic_family(db: &mut fontdb::Database, generic: fontdb::Family, pre
             fontdb::Family::SansSerif => db.set_sans_serif_family(fallback),
             fontdb::Family::Serif => db.set_serif_family(fallback),
             fontdb::Family::Monospace => db.set_monospace_family(fallback),
+            fontdb::Family::Cursive => db.set_cursive_family(fallback),
+            fontdb::Family::Fantasy => db.set_fantasy_family(fallback),
             _ => {}
         }
     }
@@ -101,6 +103,21 @@ fn ensure_generic_families(db: &mut fontdb::Database) {
             "Consolas",
             "Courier New",
         ],
+    );
+    ensure_generic_family(
+        db,
+        fontdb::Family::Cursive,
+        &[
+            "Comic Sans MS",
+            "DejaVu Sans",
+            "Liberation Sans",
+            "Noto Sans",
+        ],
+    );
+    ensure_generic_family(
+        db,
+        fontdb::Family::Fantasy,
+        &["Impact", "DejaVu Serif", "Liberation Serif", "Noto Serif"],
     );
 }
 
@@ -241,9 +258,20 @@ impl SvgEngine {
             Arc::clone(&self.empty_fontdb)
         };
 
+        // usvg wraps `Options::font_family` in `FontFamily::Named(...)` rather than
+        // resolving CSS generic keywords, so passing literal "sans-serif" drops <text>
+        // elements without an explicit font-family attribute. Pass the resolved family name.
+        let default_font_family = fontdb.family_name(&fontdb::Family::SansSerif).to_string();
+        let resources_dir = path
+            .as_deref()
+            .and_then(Path::parent)
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf);
+
         let opt = usvg::Options {
+            resources_dir,
             fontdb,
-            font_family: "sans-serif".to_string(),
+            font_family: default_font_family,
             ..Default::default()
         };
 
@@ -305,8 +333,19 @@ impl SvgEngine {
 
         // 2. Draw SVG artboard page background
         if params.svg_w > 0.0 && params.svg_h > 0.0 {
-            let art_rect_opt =
-                Rect::from_xywh(params.svg_x, params.svg_y, params.svg_w, params.svg_h);
+            // Clamp solid fills and border geometry slightly outside the viewport so extreme
+            // zoom levels (e.g. 500x on large SVGs) stay fast and avoid float precision artifacts.
+            let cw_f = width as f32;
+            let ch_f = height as f32;
+            let vis_x = params.svg_x.max(-2.0);
+            let vis_y = params.svg_y.max(-2.0);
+            let vis_r = (params.svg_x + params.svg_w).min(cw_f + 2.0);
+            let vis_b = (params.svg_y + params.svg_h).min(ch_f + 2.0);
+            let art_rect_opt = if vis_r > vis_x && vis_b > vis_y {
+                Rect::from_ltrb(vis_x, vis_y, vis_r, vis_b)
+            } else {
+                None
+            };
 
             match params.bg {
                 RenderBackground::Checkerboard => {
@@ -422,10 +461,10 @@ fn fill_artboard_checkerboard(
     let pw = pixmap.width() as i32;
     let ph = pixmap.height() as i32;
 
-    let min_x = (art_x.round() as i32).max(0);
-    let min_y = (art_y.round() as i32).max(0);
-    let max_x = ((art_x + art_w).round() as i32).min(pw);
-    let max_y = ((art_y + art_h).round() as i32).min(ph);
+    let min_x = (art_x.round() as i64).max(0).min(pw as i64) as i32;
+    let min_y = (art_y.round() as i64).max(0).min(ph as i64) as i32;
+    let max_x = ((art_x + art_w).round() as i64).max(0).min(pw as i64) as i32;
+    let max_y = ((art_y + art_h).round() as i64).max(0).min(ph as i64) as i32;
 
     if min_x >= max_x || min_y >= max_y {
         return;
@@ -444,15 +483,15 @@ fn fill_artboard_checkerboard(
         )
     };
 
-    let sq = square_size.max(4) as i32;
-    let ox = art_x.round() as i32;
-    let oy = art_y.round() as i32;
+    let sq = square_size.max(4) as i64;
+    let ox = art_x.round() as i64;
+    let oy = art_y.round() as i64;
 
     for py in min_y..max_y {
-        let row_idx = (((py - oy).abs()) / sq) % 2;
+        let row_idx = (py as i64 - oy).div_euclid(sq) & 1;
         let row_start = (py * pw) as usize;
         for px in min_x..max_x {
-            let col_idx = (((px - ox).abs()) / sq) % 2;
+            let col_idx = (px as i64 - ox).div_euclid(sq) & 1;
             pixels[row_start + px as usize] = if row_idx == col_idx { c1 } else { c2 };
         }
     }

@@ -103,8 +103,22 @@ pub fn open_in_system_default<P: AsRef<Path>>(file_path: P) -> Result<(), String
     open::that(&path).map_err(|e| format!("Failed to open with system default: {}", e))
 }
 
+#[cfg(unix)]
+fn is_executable_file(p: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    p.is_file()
+        && std::fs::metadata(p)
+            .map(|m| m.permissions().mode() & 0o111 != 0)
+            .unwrap_or(false)
+}
+
+#[cfg(not(unix))]
+fn is_executable_file(p: &Path) -> bool {
+    p.is_file()
+}
+
 fn check_path(p: PathBuf) -> Option<PathBuf> {
-    if p.is_file() {
+    if is_executable_file(&p) {
         Some(p)
     } else {
         None
@@ -119,18 +133,18 @@ fn find_in_path(binary_name: &str) -> Option<PathBuf> {
                 // Skip extensionless Unix/WSL wrapper scripts (e.g. VS Code's `bin/code`)
                 // which fail with ERROR_BAD_EXE_FORMAT when spawned directly on Windows.
                 let candidate_exe = dir.join(format!("{}.exe", binary_name));
-                if candidate_exe.is_file() {
+                if is_executable_file(&candidate_exe) {
                     return Some(candidate_exe);
                 }
                 let candidate_cmd = dir.join(format!("{}.cmd", binary_name));
-                if candidate_cmd.is_file() {
+                if is_executable_file(&candidate_cmd) {
                     return Some(candidate_cmd);
                 }
             }
             #[cfg(not(windows))]
             {
                 let candidate = dir.join(binary_name);
-                if candidate.is_file() {
+                if is_executable_file(&candidate) {
                     return Some(candidate);
                 }
             }
@@ -140,11 +154,6 @@ fn find_in_path(binary_name: &str) -> Option<PathBuf> {
 }
 
 fn find_inkscape() -> Option<PathBuf> {
-    // Linux / Mac / PATH check
-    if let Some(p) = find_in_path("inkscape") {
-        return Some(p);
-    }
-
     #[cfg(windows)]
     {
         let candidates = [
@@ -186,14 +195,10 @@ fn find_inkscape() -> Option<PathBuf> {
         }
     }
 
-    None
+    find_in_path("inkscape")
 }
 
 fn find_illustrator() -> Option<PathBuf> {
-    if let Some(p) = find_in_path("illustrator") {
-        return Some(p);
-    }
-
     #[cfg(windows)]
     {
         let adobe_root = Path::new(r"C:\Program Files\Adobe");
@@ -223,14 +228,10 @@ fn find_illustrator() -> Option<PathBuf> {
         }
     }
 
-    None
+    find_in_path("illustrator")
 }
 
 fn find_coreldraw() -> Option<PathBuf> {
-    if let Some(p) = find_in_path("coreldrw") {
-        return Some(p);
-    }
-
     #[cfg(windows)]
     {
         let corel_root = Path::new(r"C:\Program Files\Corel");
@@ -272,7 +273,7 @@ fn find_coreldraw() -> Option<PathBuf> {
         }
     }
 
-    None
+    find_in_path("coreldrw")
 }
 
 fn find_affinity() -> Option<PathBuf> {
