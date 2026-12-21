@@ -10,7 +10,6 @@ component ToolButton inherits Rectangle {
     in property <bool> active: false;
     in property <bool> enabled: true;
     in property <bool> is_light: false;
-    in property <string> tooltip_text: "";
     callback clicked();
 
     height: 32px;
@@ -119,7 +118,7 @@ export component MainWindow inherits Window {
     preferred-height: 820px;
     background: root.is_light_mode ? #f4f4f6 : #161619;
 
-    in-out property <string> app_version: "0.1.4";
+    in-out property <string> app_version: "0.2.0";
     in-out property <image> app_icon: @image-url("../resources/SvagView_Logo_Icon.svg");
     in-out property <image> viewport_image;
     in-out property <image> banner_image;
@@ -525,7 +524,6 @@ export component MainWindow inherits Window {
                         is_light: root.is_light_mode;
                         icon: root.is_fullscreen ? "unfullscreen" : "fullscreen";
                         active: root.is_fullscreen;
-                        tooltip_text: root.is_fullscreen ? "Exit Fullscreen (F11/Esc)" : "Fullscreen (F11)";
                         clicked => { root.toggle_fullscreen_clicked(); }
                     }
                 }
@@ -1360,6 +1358,7 @@ export component MainWindow inherits Window {
         x: (root.width - self.width) / 2;
         width: min(600px, root.width - 32px);
         height: 40px;
+        clip: true;
         border-radius: 8px;
         background: root.toast_is_error ?
             (root.is_light_mode ? #fef2f2 : #2d1818) :
@@ -1372,22 +1371,29 @@ export component MainWindow inherits Window {
         drop-shadow-color: #00000066;
 
         HorizontalLayout {
+            width: 100%;
+            height: 100%;
             padding-left: 14px;
             padding-right: 12px;
             spacing: 10px;
             alignment: space-between;
 
             HorizontalLayout {
+                horizontal-stretch: 1;
+                min-width: 0px;
                 spacing: 8px;
                 alignment: start;
 
                 Text {
+                    horizontal-stretch: 0;
                     text: root.toast_is_error ? "⚠️" : "✅";
                     font-size: 14px;
                     vertical-alignment: center;
                 }
 
                 Text {
+                    horizontal-stretch: 1;
+                    min-width: 0px;
                     text: root.toast_message;
                     color: root.toast_is_error ?
                         (root.is_light_mode ? #991b1b : #fca5a5) :
@@ -1399,28 +1405,40 @@ export component MainWindow inherits Window {
                 }
             }
 
-            Rectangle {
+            VerticalLayout {
+                horizontal-stretch: 0;
                 width: 20px;
-                height: 20px;
-                border-radius: 4px;
+                alignment: center;
 
-                TouchArea {
-                    mouse-cursor: pointer;
-                    clicked => {
-                        root.show_toast = false;
-                        root.dismiss_toast();
+                Rectangle {
+                    width: 20px;
+                    height: 20px;
+                    border-radius: 4px;
+                    background: ta_toast_close.has-hover ?
+                        (root.toast_is_error ?
+                            (root.is_light_mode ? #fee2e2 : #451a1a) :
+                            (root.is_light_mode ? #dcfce7 : #1a3a22)) :
+                        transparent;
+
+                    ta_toast_close := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => {
+                            root.show_toast = false;
+                            root.dismiss_toast();
+                        }
                     }
-                }
 
-                Text {
-                    text: "✕";
-                    color: root.toast_is_error ?
-                        (root.is_light_mode ? #991b1b : #fca5a5) :
-                        (root.is_light_mode ? #166534 : #86efac);
-                    font-size: 11px;
-                    font-weight: 700;
-                    horizontal-alignment: center;
-                    vertical-alignment: center;
+                    Path {
+                        width: 10px;
+                        height: 10px;
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height) / 2;
+                        stroke: root.toast_is_error ?
+                            (root.is_light_mode ? #991b1b : #fca5a5) :
+                            (root.is_light_mode ? #166534 : #86efac);
+                        stroke-width: 1.6px;
+                        commands: "M 1 1 L 9 9 M 9 1 L 1 9";
+                    }
                 }
             }
         }

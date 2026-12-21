@@ -735,3 +735,99 @@ fn test_lanczos3_downscale_overflow_guard() {
     assert!(lanczos3_downscale(&dummy, 1, 1, u32::MAX, u32::MAX).is_empty());
     assert!(lanczos3_downscale(&dummy, 0, 1, 1, 1).is_empty());
 }
+
+#[test]
+fn test_text_svg_without_font_family_attribute() {
+    let mut engine = SvgEngine::new();
+    let svg =
+        br##"<svg xmlns="http://www.w3.org/2000/svg" width="240" height="60" viewBox="0 0 240 60">
+        <text x="12" y="40" font-size="24" fill="#222222">DefaultFont</text>
+    </svg>"##
+            .to_vec();
+
+    let doc = engine
+        .load_data(svg, None)
+        .expect("Failed to parse <text> SVG without font-family");
+    assert!(
+        doc.metadata.path_count > 0 || doc.metadata.text_count > 0,
+        "Default font family must resolve to an installed font rather than literal 'sans-serif'"
+    );
+}
+
+#[test]
+fn test_relative_image_href_uses_resources_dir() {
+    let dir = std::env::temp_dir().join(format!("svagview_resdir_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // Write a tiny valid 4x4 PNG alongside the SVG
+    let mut pm = resvg::tiny_skia::Pixmap::new(4, 4).unwrap();
+    pm.fill(resvg::tiny_skia::Color::from_rgba8(20, 120, 220, 255));
+    let png_path = dir.join("tile.png");
+    std::fs::write(&png_path, pm.encode_png().unwrap()).unwrap();
+
+    let svg_path = dir.join("host.svg");
+    let svg =
+        br#"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40" viewBox="0 0 40 40">
+        <image href="tile.png" x="0" y="0" width="40" height="40"/>
+    </svg>"#;
+    std::fs::write(&svg_path, svg).unwrap();
+
+    let mut engine = SvgEngine::new();
+    let doc = engine
+        .load_file(&svg_path)
+        .expect("Failed to load host SVG");
+    assert_eq!(doc.metadata.image_count, 1);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_export_png_atomic_leaves_no_temp_file() {
+    let dir = std::env::temp_dir().join(format!("svagview_exp_atomic_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let out_path = dir.join("out.png");
+
+    let mut engine = SvgEngine::new();
+    let doc = engine
+        .load_file("test_assets/icon_dashboard.svg")
+        .expect("Failed to load test asset");
+    let opt = ExportOptions {
+        scale: 1.0,
+        custom_width: None,
+        custom_height: None,
+        background: ExportBackground::Transparent,
+    };
+    export_png(&doc.tree, &out_path, &opt).expect("Atomic PNG export failed");
+    assert!(out_path.is_file());
+    let entries: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().collect();
+    assert_eq!(entries.len(), 1, "No leftover temp file should remain");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_extreme_zoom_checkerboard_does_not_overflow() {
+    let mut engine = SvgEngine::new();
+    engine
+        .load_file("test_assets/icon_dashboard.svg")
+        .expect("Failed to load test asset");
+
+    let params = ViewportParams {
+        canvas_w: 320,
+        canvas_h: 240,
+        svg_x: -1.0e10,
+        svg_y: -1.0e10,
+        svg_w: 2.0e10,
+        svg_h: 2.0e10,
+        scale: 500.0,
+        bg: RenderBackground::Checkerboard,
+        is_light_mode: false,
+    };
+    let res = engine
+        .render_viewport(&params)
+        .expect("Extreme checkerboard render must not fail or panic");
+    assert_eq!(res.image.size().width, 320);
+    assert_eq!(res.image.size().height, 240);
+}

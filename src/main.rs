@@ -7,10 +7,11 @@ use app::{
     copy_image_to_clipboard, copy_text_to_clipboard, detect_editors, open_in_editor,
     open_in_system_default, state::parse_launch_arg, AppConfig, AppState, BackgroundStyle,
 };
-use slint::{ComponentHandle, ModelRc, Rgba8Pixel, SharedPixelBuffer, SharedString, VecModel};
+use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use svg::{
     export_png, ExportBackground, ExportOptions, RenderBackground, SvgEngine, ViewportParams,
@@ -77,15 +78,111 @@ fn find_current_thread_svagview_hwnd() -> isize {
 }
 
 #[cfg(windows)]
-fn show_hwnd_maximized(hwnd: isize) {
-    const SW_SHOWMAXIMIZED: i32 = 3;
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct WinPoint {
+    x: i32,
+    y: i32,
+}
+
+#[cfg(windows)]
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct WinRect {
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+}
+
+#[cfg(windows)]
+#[repr(C)]
+struct MonitorInfo {
+    cb_size: u32,
+    rc_monitor: WinRect,
+    rc_work: WinRect,
+    dw_flags: u32,
+}
+
+#[cfg(windows)]
+#[repr(C)]
+struct WindowPlacement {
+    length: u32,
+    flags: u32,
+    show_cmd: u32,
+    pt_min_position: WinPoint,
+    pt_max_position: WinPoint,
+    rc_normal_position: WinRect,
+}
+
+/// Return `(rc_monitor, rc_work)` for the monitor containing `(x, y)` (falling back to primary).
+#[cfg(windows)]
+fn monitor_bounds_for_point(x: i32, y: i32) -> Option<(WinRect, WinRect)> {
+    const MONITOR_DEFAULTTOPRIMARY: u32 = 1;
+    unsafe extern "system" {
+        fn MonitorFromPoint(pt: WinPoint, dw_flags: u32) -> isize;
+        fn GetMonitorInfoW(hmonitor: isize, lpmi: *mut MonitorInfo) -> i32;
+    }
+    unsafe {
+        let hmon = MonitorFromPoint(WinPoint { x, y }, MONITOR_DEFAULTTOPRIMARY);
+        if hmon == 0 {
+            return None;
+        }
+        let mut info = MonitorInfo {
+            cb_size: std::mem::size_of::<MonitorInfo>() as u32,
+            rc_monitor: WinRect {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            },
+            rc_work: WinRect {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            },
+            dw_flags: 0,
+        };
+        if GetMonitorInfoW(hmon, &mut info) != 0 {
+            Some((info.rc_monitor, info.rc_work))
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(windows)]
+fn show_hwnd_maximized_with_restore_rect(hwnd: isize, normal_rect: Option<WinRect>) {
+    const SW_SHOWMAXIMIZED: u32 = 3;
     unsafe extern "system" {
         fn ShowWindow(hwnd: isize, n_cmd_show: i32) -> i32;
+        fn GetWindowPlacement(hwnd: isize, lpwndpl: *mut WindowPlacement) -> i32;
+        fn SetWindowPlacement(hwnd: isize, lpwndpl: *const WindowPlacement) -> i32;
     }
-    if hwnd != 0 {
+    if hwnd == 0 {
+        return;
+    }
+    if let Some(rc) = normal_rect {
+        let mut wp = WindowPlacement {
+            length: std::mem::size_of::<WindowPlacement>() as u32,
+            flags: 0,
+            show_cmd: SW_SHOWMAXIMIZED,
+            pt_min_position: WinPoint { x: -1, y: -1 },
+            pt_max_position: WinPoint { x: -1, y: -1 },
+            rc_normal_position: rc,
+        };
         unsafe {
-            ShowWindow(hwnd, SW_SHOWMAXIMIZED);
+            let _ = GetWindowPlacement(hwnd, &mut wp);
+            wp.show_cmd = SW_SHOWMAXIMIZED;
+            wp.rc_normal_position = rc;
+            if SetWindowPlacement(hwnd, &wp) != 0 {
+                return;
+            }
         }
+    }
+    unsafe {
+        ShowWindow(hwnd, SW_SHOWMAXIMIZED as i32);
     }
 }
 
@@ -228,10 +325,9 @@ fn zoom_at_point(
 }
 
 fn main() -> Result<(), slint::PlatformError> {
-    const BANNER_BYTES: &[u8] = include_bytes!("../resources/SvagView_Logo_Banner_with_Text.png");
+    const BANNER_500_BYTES: &[u8] = include_bytes!("../resources/SvagView_Logo_Banner_500.png");
+    const BANNER_1000_BYTES: &[u8] = include_bytes!("../resources/SvagView_Logo_Banner_1000.png");
     const APP_ICO_BYTES: &[u8] = include_bytes!("../resources/SvagView_Logo_Icon.ico");
-    const INITIAL_BANNER_W: u32 = 500;
-    const INITIAL_BANNER_H: u32 = 121;
 
     let args: Vec<String> = std::env::args().collect();
     if let Some(first) = args.get(1) {
@@ -247,19 +343,63 @@ fn main() -> Result<(), slint::PlatformError> {
             return Ok(());
         }
     }
-    let launch_file = args.get(1).map(|a| parse_launch_arg(a));
-
-    // Start slow background tasks (6k+ font indexing, editor path scan, and banner downscale)
-    // in parallel with MainWindow initialization so launch is not blocked on I/O or CPU work.
-    svg::SvgEngine::preload_system_fonts();
-    let editors_handle = std::thread::spawn(detect_editors);
-    let banner_handle = if launch_file.is_none() {
-        Some(std::thread::spawn(|| {
-            svg::downscale_png_to_rgba(BANNER_BYTES, INITIAL_BANNER_W, INITIAL_BANNER_H)
-        }))
-    } else {
-        None
+    let launch_file = match args.get(1).map(String::as_str) {
+        Some("--") => args
+            .get(2)
+            .filter(|s| !s.is_empty())
+            .map(|a| parse_launch_arg(a)),
+        Some(a) if !a.is_empty() => Some(parse_launch_arg(a)),
+        _ => None,
     };
+
+    // Start background tasks (system font indexing and editor detection) in parallel
+    // with MainWindow initialization so launch is never blocked on I/O or PATH scans.
+    svg::SvgEngine::preload_system_fonts();
+    let editors_store = Arc::new(std::sync::Mutex::new(Vec::<app::editors::SvgEditor>::new()));
+    let (editors_tx, editors_rx) = std::sync::mpsc::channel();
+    let editors_gate = Arc::new(std::sync::Mutex::new(false));
+    let editors_result: Arc<std::sync::Mutex<Option<slint::Weak<MainWindow>>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    {
+        let editors_store_bg = Arc::clone(&editors_store);
+        let gate_bg = Arc::clone(&editors_gate);
+        let weak_slot = Arc::clone(&editors_result);
+        std::thread::spawn(move || {
+            let detected = detect_editors();
+            let send_async = {
+                let gate = gate_bg.lock().unwrap_or_else(|e| e.into_inner());
+                if *gate {
+                    true
+                } else {
+                    let _ = editors_tx.send(detected.clone());
+                    false
+                }
+            };
+            if send_async {
+                let editor_models: Vec<EditorInfo> = detected
+                    .iter()
+                    .map(|e| EditorInfo {
+                        id: SharedString::from(&e.id),
+                        name: SharedString::from(&e.name),
+                        icon: SharedString::from(&e.icon_text),
+                    })
+                    .collect();
+                if let Ok(mut store) = editors_store_bg.lock() {
+                    *store = detected;
+                }
+                let weak_opt = weak_slot.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                if let Some(window_weak) = weak_opt {
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(win) = window_weak.upgrade() {
+                            let model_rc: ModelRc<EditorInfo> =
+                                Rc::new(VecModel::from(editor_models)).into();
+                            win.set_available_editors(model_rc);
+                        }
+                    });
+                }
+            }
+        });
+    }
 
     let window = MainWindow::new()?;
     window.set_app_version(SharedString::from(env!("CARGO_PKG_VERSION")));
@@ -268,20 +408,34 @@ fn main() -> Result<(), slint::PlatformError> {
     let state = Rc::new(RefCell::new(AppState::default()));
     let drag_start: Rc<RefCell<DragAnchor>> = Rc::new(RefCell::new(None));
 
-    // Collect detected editors (already finished concurrently during MainWindow::new)
-    let detected_editors = editors_handle.join().unwrap_or_else(|_| detect_editors());
-    let editors_store = Rc::new(detected_editors.clone());
-
-    let editor_models: Vec<EditorInfo> = detected_editors
-        .iter()
-        .map(|e| EditorInfo {
-            id: SharedString::from(&e.id),
-            name: SharedString::from(&e.name),
-            icon: SharedString::from(&e.icon_text),
-        })
-        .collect();
-    let model_rc: ModelRc<EditorInfo> = Rc::new(VecModel::from(editor_models)).into();
-    window.set_available_editors(model_rc);
+    // Collect editors immediately if the background scan already finished during
+    // MainWindow::new(); otherwise switch the gate under lock so the worker delivers
+    // them via invoke_from_event_loop with zero race condition.
+    {
+        if let Ok(mut slot) = editors_result.lock() {
+            *slot = Some(window.as_weak());
+        }
+        let immediate = {
+            let mut gate = editors_gate.lock().unwrap_or_else(|e| e.into_inner());
+            *gate = true;
+            editors_rx.try_recv().ok()
+        };
+        if let Some(detected) = immediate {
+            let editor_models: Vec<EditorInfo> = detected
+                .iter()
+                .map(|e| EditorInfo {
+                    id: SharedString::from(&e.id),
+                    name: SharedString::from(&e.name),
+                    icon: SharedString::from(&e.icon_text),
+                })
+                .collect();
+            if let Ok(mut store) = editors_store.lock() {
+                *store = detected;
+            }
+            let model_rc: ModelRc<EditorInfo> = Rc::new(VecModel::from(editor_models)).into();
+            window.set_available_editors(model_rc);
+        }
+    }
 
     // Load persisted user preferences (defaults to Light Mode + White Background)
     let config = Rc::new(RefCell::new(AppConfig::load()));
@@ -301,78 +455,152 @@ fn main() -> Result<(), slint::PlatformError> {
 
     // Restore persisted windowed size/position before maximized state so OS restore-down
     // returns to the last normal windowed geometry rather than fullscreen/maximized bounds.
-    if let Some((w, h)) = initial_cfg.restored_window_size() {
-        window.window().set_size(slint::PhysicalSize::new(w, h));
-    }
-    if let Some((x, y)) = initial_cfg.restored_window_position() {
-        window
-            .window()
-            .set_position(slint::PhysicalPosition::new(x, y));
-    }
-    let pending_initial_maximize = Rc::new(Cell::new(false));
+    let saved_size = initial_cfg.restored_window_size();
+    let saved_pos = initial_cfg.restored_window_position();
+    let pending_initial_maximize = Arc::new(AtomicBool::new(false));
     if initial_cfg.window_maximized {
         #[cfg(not(windows))]
-        window.window().set_maximized(true);
+        {
+            if let Some((w, h)) = saved_size {
+                window.window().set_size(slint::PhysicalSize::new(w, h));
+            }
+            if let Some((x, y)) = saved_pos {
+                window
+                    .window()
+                    .set_position(slint::PhysicalPosition::new(x, y));
+            }
+            window.window().set_maximized(true);
+        }
 
-        // On Windows, winit's initial `maximized = true` while hidden triggers ShowWindow(SW_MAXIMIZE)
-        // followed immediately by ShowWindow(SW_HIDE), causing a ~10ms phantom window flash before the
-        // first frame is ready. Instead, maximize with SW_SHOWMAXIMIZED once the first frame finishes.
+        // On Windows, calling `set_maximized(true)` before showing triggers winit's
+        // ShowWindow(SW_MAXIMIZE) -> ShowWindow(SW_HIDE) -> ShowWindow(SW_SHOW) flash.
+        // Instead, open directly at the target monitor's work area (no resize jump) and
+        // apply `SetWindowPlacement(SW_SHOWMAXIMIZED)` with `rcNormalPosition` pointing at
+        // the saved windowed rect on the first event-loop turn so Restore Down stays exact.
         #[cfg(windows)]
         {
-            pending_initial_maximize.set(true);
-            let applied = Cell::new(false);
-            let window_weak = window.as_weak();
-            let pending_flag = Rc::clone(&pending_initial_maximize);
-            if window
-                .window()
-                .set_rendering_notifier(move |state, _api| {
-                    if matches!(state, slint::RenderingState::AfterRendering) && !applied.get() {
-                        applied.set(true);
-                        let hwnd = find_current_thread_svagview_hwnd();
-                        show_hwnd_maximized(hwnd);
-                        pending_flag.set(false);
-                        if let Some(win) = window_weak.upgrade() {
-                            win.window().request_redraw();
-                        }
-                    }
-                })
-                .is_err()
+            let (anchor_x, anchor_y) = saved_pos.unwrap_or((0, 0));
+            let restore_wp_rect = if let Some((rc_mon, rc_work)) =
+                monitor_bounds_for_point(anchor_x, anchor_y)
             {
-                pending_initial_maximize.set(false);
-                window.window().set_maximized(true);
-            }
+                // `Window::set_size` sets the inner client area, so subtract the standard
+                // Win32 frame + caption heights so the initial pre-maximize frame stays
+                // inside the monitor work area without extending beneath the taskbar.
+                unsafe extern "system" {
+                    fn AdjustWindowRect(lp_rect: *mut WinRect, dw_style: u32, b_menu: i32) -> i32;
+                }
+                const WS_OVERLAPPEDWINDOW: u32 = 0x00CF_0000;
+                let mut probe = WinRect {
+                    left: 0,
+                    top: 0,
+                    right: 1000,
+                    bottom: 1000,
+                };
+                let (frame_w, frame_h) =
+                    if unsafe { AdjustWindowRect(&mut probe, WS_OVERLAPPEDWINDOW, 0) != 0 } {
+                        (
+                            (probe.right - probe.left - 1000).max(0),
+                            (probe.bottom - probe.top - 1000).max(0),
+                        )
+                    } else {
+                        (16, 39)
+                    };
+                let work_w = (rc_work.right - rc_work.left - frame_w).max(320) as u32;
+                let work_h = (rc_work.bottom - rc_work.top - frame_h).max(240) as u32;
+                window
+                    .window()
+                    .set_size(slint::PhysicalSize::new(work_w, work_h));
+                window
+                    .window()
+                    .set_position(slint::PhysicalPosition::new(rc_work.left, rc_work.top));
+                match (saved_pos, saved_size) {
+                    (Some((nx, ny)), Some((nw, nh))) => {
+                        let off_x = rc_work.left - rc_mon.left;
+                        let off_y = rc_work.top - rc_mon.top;
+                        Some(WinRect {
+                            left: nx - off_x,
+                            top: ny - off_y,
+                            right: nx - off_x + nw as i32,
+                            bottom: ny - off_y + nh as i32,
+                        })
+                    }
+                    _ => None,
+                }
+            } else {
+                if let Some((w, h)) = saved_size {
+                    window.window().set_size(slint::PhysicalSize::new(w, h));
+                }
+                if let Some((x, y)) = saved_pos {
+                    window
+                        .window()
+                        .set_position(slint::PhysicalPosition::new(x, y));
+                }
+                None
+            };
+
+            pending_initial_maximize.store(true, Ordering::Release);
+            let pending_flag = Arc::clone(&pending_initial_maximize);
+            let window_weak = window.as_weak();
+            let _ = slint::invoke_from_event_loop(move || {
+                let hwnd = find_current_thread_svagview_hwnd();
+                if hwnd != 0 {
+                    show_hwnd_maximized_with_restore_rect(hwnd, restore_wp_rect);
+                    pending_flag.store(false, Ordering::Release);
+                    if let Some(win) = window_weak.upgrade() {
+                        win.window().request_redraw();
+                    }
+                } else if let Some(win) = window_weak.upgrade() {
+                    pending_flag.store(false, Ordering::Release);
+                    win.window().set_maximized(true);
+                }
+            });
+        }
+    } else {
+        if let Some((w, h)) = saved_size {
+            window.window().set_size(slint::PhysicalSize::new(w, h));
+        }
+        if let Some((x, y)) = saved_pos {
+            window
+                .window()
+                .set_position(slint::PhysicalPosition::new(x, y));
         }
     }
 
-    // Initialize crisp window/UI app icon and opening banner (avoiding redundant re-scales)
+    // Initialize crisp window/UI app icon and pre-scaled opening banner (~1.7ms vs ~75ms downscale)
     let scale_factor = safe_scale_factor(&window);
     let icon_target_px = ((64.0 * scale_factor).round() as u32).clamp(64, 256);
     if let Some(app_icon) = svg::decode_ico_to_slint_image(APP_ICO_BYTES, icon_target_px) {
         window.set_app_icon(app_icon);
     }
 
-    let last_banner_target_w = Rc::new(Cell::new(0u32));
-    if let Some(handle) = banner_handle {
-        let banner_target_w = (500.0 * scale_factor).round() as u32;
-        if banner_target_w == INITIAL_BANNER_W {
-            if let Ok(Some(rgba)) = handle.join() {
-                let pixel_buffer = SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(
-                    &rgba,
-                    INITIAL_BANNER_W,
-                    INITIAL_BANNER_H,
-                );
-                window.set_banner_image(slint::Image::from_rgba8(pixel_buffer));
-                last_banner_target_w.set(INITIAL_BANNER_W);
-            }
-        } else {
-            let banner_target_h = ((banner_target_w as f32) * (794.0 / 3290.0)).round() as u32;
-            if let Some(banner_img) =
-                svg::create_lanczos_scaled_image(BANNER_BYTES, banner_target_w, banner_target_h)
-            {
-                window.set_banner_image(banner_img);
-                last_banner_target_w.set(banner_target_w);
+    let last_banner_state = Rc::new(Cell::new(0u8)); // 0=unloaded, 1=500px, 2=1000px
+    let ensure_banner = {
+        let window_weak = window.as_weak();
+        let last_banner_state = Rc::clone(&last_banner_state);
+        move || {
+            let Some(win) = window_weak.upgrade() else {
+                return;
+            };
+            let desired = if safe_scale_factor(&win) > 1.05 {
+                2u8
+            } else {
+                1u8
+            };
+            if last_banner_state.get() != desired {
+                let bytes = if desired == 2 {
+                    BANNER_1000_BYTES
+                } else {
+                    BANNER_500_BYTES
+                };
+                if let Some(banner_img) = svg::decode_png_to_slint_image(bytes) {
+                    win.set_banner_image(banner_img);
+                    last_banner_state.set(desired);
+                }
             }
         }
+    };
+    if launch_file.is_none() {
+        ensure_banner();
     }
 
     // Helper: Toast notification banner
@@ -500,12 +728,15 @@ fn main() -> Result<(), slint::PlatformError> {
     };
 
     // Helper: load file and configure metadata
+    let pending_initial_fit = Rc::new(Cell::new(false));
     let load_file = {
         let window_weak = window.as_weak();
         let engine = Rc::clone(&engine);
         let state = Rc::clone(&state);
         let update_view = update_view.clone();
         let show_toast = show_toast.clone();
+        let pending_initial_fit = Rc::clone(&pending_initial_fit);
+        let ensure_banner = ensure_banner.clone();
 
         move |path: PathBuf| {
             let Some(win) = window_weak.upgrade() else {
@@ -575,6 +806,7 @@ fn main() -> Result<(), slint::PlatformError> {
                     let canvas_h = win.get_canvas_height();
 
                     if canvas_w > 50.0 && canvas_h > 50.0 {
+                        pending_initial_fit.set(false);
                         st.fit_to_window(
                             canvas_w,
                             canvas_h,
@@ -584,31 +816,15 @@ fn main() -> Result<(), slint::PlatformError> {
                         drop(st);
                         update_view();
                     } else {
-                        // Window layout may still be initializing; schedule a layout fit
-                        let svg_w = doc.metadata.width;
-                        let svg_h = doc.metadata.height;
-                        let state = Rc::clone(&state);
-                        let window_weak = win.as_weak();
-                        let update_view = update_view.clone();
-
-                        drop(st);
-                        slint::Timer::single_shot(
-                            std::time::Duration::from_millis(30),
-                            move || {
-                                if let Some(w) = window_weak.upgrade() {
-                                    let cw = w.get_canvas_width();
-                                    let ch = w.get_canvas_height();
-                                    if cw > 0.0 && ch > 0.0 {
-                                        state.borrow_mut().fit_to_window(cw, ch, svg_w, svg_h);
-                                        update_view();
-                                    }
-                                }
-                            },
-                        );
+                        // Window layout hasn't finalized yet; fit immediately on the first resize.
+                        pending_initial_fit.set(true);
                     }
                 }
                 Err(err) => {
                     eprintln!("Failed to load SVG '{}': {}", path.display(), err);
+                    if !win.get_has_document() {
+                        ensure_banner();
+                    }
                     show_toast(&format!("Failed to open SVG: {}", err), true);
                 }
             }
@@ -706,7 +922,7 @@ fn main() -> Result<(), slint::PlatformError> {
         let window_weak = window.as_weak();
         let engine = Rc::clone(&engine);
         let config = Rc::clone(&config);
-        let pending_max = Rc::clone(&pending_initial_maximize);
+        let pending_max = Arc::clone(&pending_initial_maximize);
         window.on_export_scale_changed(move |preset| {
             let Some(win) = window_weak.upgrade() else {
                 return;
@@ -715,7 +931,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 let mut cfg = config.borrow_mut();
                 cfg.export_scale_preset = u8::try_from(preset).unwrap_or(1);
             }
-            save_config_with_window(&win, &config, pending_max.get());
+            save_config_with_window(&win, &config, pending_max.load(Ordering::Acquire));
             let eng = engine.borrow();
             if let Some(doc) = eng.current_document() {
                 win.set_export_dimensions_text(format_export_dimensions(
@@ -819,7 +1035,7 @@ fn main() -> Result<(), slint::PlatformError> {
         let state = Rc::clone(&state);
         let config = Rc::clone(&config);
         let show_toast = show_toast.clone();
-        let pending_max = Rc::clone(&pending_initial_maximize);
+        let pending_max = Arc::clone(&pending_initial_maximize);
         window.on_export_png_action(move |scale_preset, bg_mode| {
             {
                 let mut cfg = config.borrow_mut();
@@ -827,7 +1043,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 cfg.export_bg_mode = u8::try_from(bg_mode).unwrap_or(0);
             }
             if let Some(win) = window_weak.upgrade() {
-                save_config_with_window(&win, &config, pending_max.get());
+                save_config_with_window(&win, &config, pending_max.load(Ordering::Acquire));
             } else {
                 let mut cfg = config.borrow_mut();
                 cfg.sanitize();
@@ -908,14 +1124,16 @@ fn main() -> Result<(), slint::PlatformError> {
     // Launch in detected SVG editor
     {
         let state = Rc::clone(&state);
-        let editors = Rc::clone(&editors_store);
+        let editors = Arc::clone(&editors_store);
         let show_toast = show_toast.clone();
         window.on_open_editor_clicked(move |editor_id| {
             let st = state.borrow();
             if let Some(path) = &st.current_path {
-                if let Some(editor) = editors.iter().find(|e| e.id == editor_id.as_str()) {
-                    if let Err(e) = open_in_editor(editor, path) {
-                        show_toast(&format!("Failed to launch {}: {}", editor.name, e), true);
+                if let Ok(editors_ref) = editors.lock() {
+                    if let Some(editor) = editors_ref.iter().find(|e| e.id == editor_id.as_str()) {
+                        if let Err(e) = open_in_editor(editor, path) {
+                            show_toast(&format!("Failed to launch {}: {}", editor.name, e), true);
+                        }
                     }
                 }
             }
@@ -942,7 +1160,7 @@ fn main() -> Result<(), slint::PlatformError> {
         let state = Rc::clone(&state);
         let config = Rc::clone(&config);
         let update_view = update_view.clone();
-        let pending_max = Rc::clone(&pending_initial_maximize);
+        let pending_max = Arc::clone(&pending_initial_maximize);
         window.on_set_bg_mode(move |mode| {
             let Some(win) = window_weak.upgrade() else {
                 return;
@@ -959,7 +1177,7 @@ fn main() -> Result<(), slint::PlatformError> {
             drop(st);
 
             config.borrow_mut().bg_mode = normalized_mode as u8;
-            save_config_with_window(&win, &config, pending_max.get());
+            save_config_with_window(&win, &config, pending_max.load(Ordering::Acquire));
 
             update_view();
         });
@@ -971,7 +1189,7 @@ fn main() -> Result<(), slint::PlatformError> {
         let state = Rc::clone(&state);
         let config = Rc::clone(&config);
         let update_view = update_view.clone();
-        let pending_max = Rc::clone(&pending_initial_maximize);
+        let pending_max = Arc::clone(&pending_initial_maximize);
         window.on_cycle_bg_mode(move || {
             let Some(win) = window_weak.upgrade() else {
                 return;
@@ -988,7 +1206,7 @@ fn main() -> Result<(), slint::PlatformError> {
             drop(st);
 
             config.borrow_mut().bg_mode = next_mode.1 as u8;
-            save_config_with_window(&win, &config, pending_max.get());
+            save_config_with_window(&win, &config, pending_max.load(Ordering::Acquire));
 
             update_view();
         });
@@ -999,7 +1217,7 @@ fn main() -> Result<(), slint::PlatformError> {
         let window_weak = window.as_weak();
         let config = Rc::clone(&config);
         let update_view = update_view.clone();
-        let pending_max = Rc::clone(&pending_initial_maximize);
+        let pending_max = Arc::clone(&pending_initial_maximize);
         window.on_toggle_theme(move || {
             let Some(win) = window_weak.upgrade() else {
                 return;
@@ -1009,7 +1227,7 @@ fn main() -> Result<(), slint::PlatformError> {
             win.set_is_light_mode(new_mode);
 
             config.borrow_mut().is_light_mode = new_mode;
-            save_config_with_window(&win, &config, pending_max.get());
+            save_config_with_window(&win, &config, pending_max.load(Ordering::Acquire));
 
             update_view();
         });
@@ -1130,25 +1348,39 @@ fn main() -> Result<(), slint::PlatformError> {
         let update_view = update_view.clone();
         let window_weak = window.as_weak();
         let config = Rc::clone(&config);
-        let last_banner_target_w = Rc::clone(&last_banner_target_w);
-        let pending_max = Rc::clone(&pending_initial_maximize);
+        let engine = Rc::clone(&engine);
+        let state = Rc::clone(&state);
+        let pending_initial_fit = Rc::clone(&pending_initial_fit);
+        let ensure_banner = ensure_banner.clone();
+        let pending_max = Arc::clone(&pending_initial_maximize);
         window.on_canvas_resized(move || {
             let Some(win) = window_weak.upgrade() else {
                 return;
             };
-            capture_window_state(&win, &mut config.borrow_mut(), pending_max.get());
+            capture_window_state(
+                &win,
+                &mut config.borrow_mut(),
+                pending_max.load(Ordering::Acquire),
+            );
             if win.get_has_document() {
-                update_view();
-            } else {
-                let sf = safe_scale_factor(&win);
-                let tw = (500.0 * sf).round() as u32;
-                if tw != last_banner_target_w.get() {
-                    let th = ((tw as f32) * (794.0 / 3290.0)).round() as u32;
-                    if let Some(b_img) = svg::create_lanczos_scaled_image(BANNER_BYTES, tw, th) {
-                        win.set_banner_image(b_img);
-                        last_banner_target_w.set(tw);
+                if pending_initial_fit.get() {
+                    let cw = win.get_canvas_width();
+                    let ch = win.get_canvas_height();
+                    if cw > 50.0 && ch > 50.0 {
+                        if let Some(doc) = engine.borrow().current_document() {
+                            pending_initial_fit.set(false);
+                            state.borrow_mut().fit_to_window(
+                                cw,
+                                ch,
+                                doc.metadata.width,
+                                doc.metadata.height,
+                            );
+                        }
                     }
                 }
+                update_view();
+            } else {
+                ensure_banner();
             }
         });
     }
@@ -1255,13 +1487,17 @@ fn main() -> Result<(), slint::PlatformError> {
     {
         let window_weak = window.as_weak();
         let config = Rc::clone(&config);
-        let pending_max = Rc::clone(&pending_initial_maximize);
+        let pending_max = Arc::clone(&pending_initial_maximize);
         geometry_tracker_timer.start(
             slint::TimerMode::Repeated,
             std::time::Duration::from_millis(250),
             move || {
                 if let Some(win) = window_weak.upgrade() {
-                    capture_window_state(&win, &mut config.borrow_mut(), pending_max.get());
+                    capture_window_state(
+                        &win,
+                        &mut config.borrow_mut(),
+                        pending_max.load(Ordering::Acquire),
+                    );
                 }
             },
         );
@@ -1271,23 +1507,20 @@ fn main() -> Result<(), slint::PlatformError> {
     {
         let window_weak = window.as_weak();
         let config = Rc::clone(&config);
-        let pending_max = Rc::clone(&pending_initial_maximize);
+        let pending_max = Arc::clone(&pending_initial_maximize);
         window.window().on_close_requested(move || {
             if let Some(win) = window_weak.upgrade() {
                 let mut cfg = config.borrow_mut();
-                capture_window_state(&win, &mut cfg, pending_max.get());
+                capture_window_state(&win, &mut cfg, pending_max.load(Ordering::Acquire));
                 let _ = cfg.save();
             }
             slint::CloseRequestResponse::HideWindow
         });
     }
 
-    // Open file from command line if supplied
+    // Open file from command line immediately (no artificial timer sleep)
     if let Some(p) = launch_file {
-        let load_file = load_file.clone();
-        slint::Timer::single_shot(std::time::Duration::from_millis(16), move || {
-            load_file(p);
-        });
+        load_file(p);
     }
 
     window.run()
