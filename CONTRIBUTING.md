@@ -9,7 +9,7 @@ Please be respectful, constructive, and welcoming in all interactions across iss
 ## Development Setup
 
 ### Prerequisites
-- **Rust Toolchain**: Rust 1.85+ (`rustup update stable`)
+- **Rust Toolchain**: Rust 1.95+ (`rustup update stable`)
 - **System Dependencies** (Linux only):
   ```bash
   sudo apt-get install -y libfontconfig1-dev libxkbcommon-dev libxcb-shape0-dev libxcb-xfixes0-dev

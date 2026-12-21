@@ -9,7 +9,7 @@
 [![CI](https://github.com/DoctorLestrange/SvagView/actions/workflows/ci.yml/badge.svg)](https://github.com/DoctorLestrange/SvagView/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/DoctorLestrange/SvagView?include_prereleases&style=flat-square)](https://github.com/DoctorLestrange/SvagView/releases)
 [![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg?style=flat-square)](LICENSE)
-[![Rust](https://img.shields.io/badge/rust-1.85%2B-orange.svg?style=flat-square)](https://www.rust-lang.org/)
+[![Rust](https://img.shields.io/badge/rust-1.95%2B-orange.svg?style=flat-square)](https://www.rust-lang.org/)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux-lightgrey.svg?style=flat-square)]()
 [![Zero Chromium](https://img.shields.io/badge/chromium-none-success.svg?style=flat-square)]()
 
@@ -31,7 +31,7 @@ Most generic image viewers treat an SVG as a static bitmap: they rasterize it on
 * 🎯 **1:1 Cursor-Locked Panning**: Mouse panning uses exact pointer-anchor offsets. Moving your mouse 10px moves the canvas by exactly 10px. Zero acceleration drift, zero jumping, zero rubber-banding.
 * 🖼️ **True Vector Artboard**: Renders the SVG with its authentic document boundaries, aspect ratio, and artboard outline on a clean workspace, matching the UX of Figma, Adobe Illustrator, and Inkscape.
 * 💾 **Constant Minimal Memory Footprint**: The raster buffer is bound only to the visible screen canvas (~3–5 MB), preventing memory spikes and out-of-memory crashes even under extreme zoom.
-* 🚀 **Zero Chromium / Zero Electron**: Built entirely in 100% compiled native Rust with a Slint GUI. Starts in milliseconds, uses negligible RAM, and requires no web runtime.
+* 🚀 **Zero Chromium / Zero OpenGL Driver Overhead**: Built in 100% compiled native Rust with Slint's native software renderer (`softbuffer`). Launches in ~150 ms with no GPU driver initialization, no shader compilation, and no OpenGL compatibility glitches.
 
 ---
 
@@ -131,21 +131,21 @@ Automatically scans the operating system on launch and displays dedicated quick-
 
 ## 📥 Installation & Downloads
 
-Pre-compiled packages and installers are available directly on the [GitHub Releases](https://github.com/DoctorLestrange/SvagView/releases) page for version **v0.1.4**:
+Pre-compiled packages and installers are available directly on the [GitHub Releases](https://github.com/DoctorLestrange/SvagView/releases) page for version **v0.2.0**:
 
 ### 🪟 Windows (x86_64)
-- **Windows Setup Installer (Recommended)**: [`svagview-v0.1.4-windows-setup.exe`](https://github.com/DoctorLestrange/SvagView/releases)  
+- **Windows Setup Installer (Recommended)**: [`svagview-v0.2.0-windows-setup.exe`](https://github.com/DoctorLestrange/SvagView/releases)  
   *Full Windows installation wizard with Start Menu shortcut, optional Desktop icon, and automatic `.svg` / `.svgz` file associations.*
-- **Portable ZIP**: [`svagview-v0.1.4-windows-x86_64.zip`](https://github.com/DoctorLestrange/SvagView/releases)  
+- **Portable ZIP**: [`svagview-v0.2.0-windows-x86_64.zip`](https://github.com/DoctorLestrange/SvagView/releases)  
   *No installation required. Unzip and run `svagview.exe` anywhere.*
-- **Standalone Executable**: [`svagview-v0.1.4-windows-x86_64.exe`](https://github.com/DoctorLestrange/SvagView/releases)
+- **Standalone Executable**: [`svagview-v0.2.0-windows-x86_64.exe`](https://github.com/DoctorLestrange/SvagView/releases)
 
 ### 🐧 Linux (x86_64)
-- **Debian / Ubuntu Package (Recommended)**: [`svagview_0.1.4_amd64.deb`](https://github.com/DoctorLestrange/SvagView/releases)  
-  *Double-click to install or run `sudo apt install ./svagview_0.1.4_amd64.deb`. Integrates into your application menu and file manager.*
-- **Portable Tarball**: [`svagview-v0.1.4-linux-x86_64.tar.gz`](https://github.com/DoctorLestrange/SvagView/releases)  
+- **Debian / Ubuntu Package (Recommended)**: [`svagview_0.2.0_amd64.deb`](https://github.com/DoctorLestrange/SvagView/releases)  
+  *Double-click to install or run `sudo apt install ./svagview_0.2.0_amd64.deb`. Integrates into your application menu and file manager.*
+- **Portable Tarball**: [`svagview-v0.2.0-linux-x86_64.tar.gz`](https://github.com/DoctorLestrange/SvagView/releases)  
   *Extract and run anywhere.*
-- **Standalone Binary**: [`svagview-v0.1.4-linux-x86_64`](https://github.com/DoctorLestrange/SvagView/releases)
+- **Standalone Binary**: [`svagview-v0.2.0-linux-x86_64`](https://github.com/DoctorLestrange/SvagView/releases)
 
 ### Install with Cargo
 If you have Rust installed, install SvagView directly via Cargo:
@@ -156,7 +156,7 @@ cargo install --git https://github.com/DoctorLestrange/SvagView.git
 ### Build from Source
 
 #### Prerequisites
-- [Rust 1.85+](https://rustup.rs/)
+- [Rust 1.95+](https://rustup.rs/)
 - On Linux, install font and window dependencies:
   ```bash
   sudo apt-get install -y libfontconfig1-dev libxkbcommon-dev libxcb-shape0-dev libxcb-xfixes0-dev
@@ -232,7 +232,12 @@ Example `settings.json`:
   "is_light_mode": true,
   "bg_mode": 1,
   "export_scale_preset": 1,
-  "export_bg_mode": 0
+  "export_bg_mode": 0,
+  "window_maximized": false,
+  "window_x": 120,
+  "window_y": 80,
+  "window_width": 1240,
+  "window_height": 820
 }
 ```
 

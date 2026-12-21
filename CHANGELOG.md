@@ -5,6 +5,29 @@ All notable changes to **SvagView** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-12-21
+
+### Performance
+- **3×–7× Faster Launch (Native Software Renderer)**: Switched Slint from the OpenGL (`femtovg` / `glutin` / WGL) renderer to Slint's built-in `renderer-software` (`softbuffer` with damage tracking), eliminating OpenGL driver initialization and shader compilation overhead. Cold/warm Windows startup dropped from `1,027 ms` / `435–481 ms` to `~130–188 ms`, SVG CLI launches dropped from `479–557 ms` to `~145–179 ms`, binary size dropped from `15.22 MB` to `14.49 MB`, and OpenGL driver issues (such as AMD Radeon triple-buffering black screens) are eliminated.
+- **Non-Blocking Editor Detection**: Checked standard install paths before scanning `PATH` and delivered late results asynchronously via a race-free mutex-gated `invoke_from_event_loop` handoff.
+- **Pre-Scaled Welcome Banners**: Added pre-scaled `500×121` and `1000×241` Lanczos3 banner assets (`~1.7–2.6 ms` decode instead of `~75 ms` decoding and downscaling the `3290×794` PNG on every launch).
+- **Zero-Delay CLI File Open**: Removed the artificial `16 ms` launch timer and `30 ms` layout retry timer; CLI SVG files load immediately and fit on the first `canvas_resized` event.
+- **Faster Folder Scanning**: Replaced per-entry extension allocations with `eq_ignore_ascii_case` and switched folder sorting to `sort_by_cached_key`.
+
+### Fixed
+- **Default `<text>` Elements Without `font-family`**: Passed the resolved `fontdb` `SansSerif` family name into `usvg::Options::font_family` instead of literal `"sans-serif"` (which `usvg 0.50` treats as a named font and silently drops when absent), and added `Cursive`/`Fantasy` generic family fallbacks.
+- **Relative `<image>` Assets**: Set `usvg::Options::resources_dir` to the loaded SVG's parent directory so relative linked raster images resolve accurately instead of depending on working directory.
+- **Extreme-Zoom Checkerboard & Border Safety**: Switched `fill_artboard_checkerboard` math to `i64` with `div_euclid` (preventing `i32` overflow and origin seam glitches at `500×` zoom) and clamped solid background/border geometry to viewport bounds.
+- **Atomic PNG Export**: Wrote exported PNGs through a sibling temp file + rename with cleanup on failure so interrupted exports never corrupt existing files.
+- **Windows Maximized Startup Geometry**: Pre-sized maximized launches to the target monitor's work area and applied `SetWindowPlacement(SW_SHOWMAXIMIZED)` with workspace-adjusted `rcNormalPosition`, eliminating both `SHOW → HIDE → SHOW` flashes and small-to-large startup jumps while preserving Restore Down bounds.
+- **XDG/Env, Unix Executable & ICO Guards**: Ignored empty `APPDATA` and empty/relative `XDG_CONFIG_HOME`, verified Unix execute bits (`0o111`) in editor detection, guarded zero-sized ICO DIB entries, filtered empty CLI args and supported `--` end-of-options, and removed the unused `tooltip_text` property from `ToolButton`.
+- **Toast Close Button & Failed-CLI Banner**: Replaced the missing/unreliable toast `✕` Unicode glyph with a crisp vector `Path` close icon (matching `ToolButton`) with proper flex stretch/elision and clipping, and ensured the welcome banner loads cleanly when a CLI SVG path fails to open.
+
+### Changed
+- Corrected minimum supported Rust version (`rust-version = "1.95"`) in `Cargo.toml`, `README.md`, and `CONTRIBUTING.md` to match `slint 1.19.0`, and documented persisted window state fields in `README.md`.
+- Expanded `tests/svg_tests.rs` to 28 automated tests covering `<text>` without `font-family`, relative `<image>` resolution via `resources_dir`, atomic PNG export, and extreme-zoom checkerboard coordinates.
+- Updated `Cargo.toml`, `Cargo.lock`, Inno Setup metadata, UI version fallback, documentation, issue template, and GitHub Release workflow for `v0.2.0`.
+
 ## [0.1.4] - 2026-12-20
 
 ### Fixed
