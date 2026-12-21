@@ -1,6 +1,6 @@
 [package]
 name = "svagview"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 rust-version = "1.95"
 description = "Lightweight, ultra-fast native SVG/SVGZ viewer and export tool built with Rust, Slint, and resvg"

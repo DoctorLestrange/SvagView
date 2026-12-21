@@ -5,6 +5,15 @@ All notable changes to **SvagView** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.1] - 2026-12-21
+
+### Fixed
+- **Windows Seamless Maximized Startup**: Replaced work-area pre-sizing and deferred `SetWindowPlacement` maximization with a short-lived current-thread `WH_CBT` hook using `DwmSetWindowAttribute(DWMWA_CLOAK = 13)`, keeping the main window hidden throughout `winit`'s `CreateWindowExW → SW_MAXIMIZE → SW_HIDE → SW_SHOW` sequence so the very first visible frame opens directly maximized with no intermediate size/position jump or flash while preserving exact Restore Down bounds.
+- **Initial SVG Fit on Maximized Launch**: Converted `pending_initial_fit` to `Arc<AtomicBool>` and kept initial fit armed while `pending_initial_maximize` is active (instead of locking zoom to the pre-maximize restored size), re-fitting via `invoke_canvas_resized()` before uncloaking so CLI-opened SVGs appear fitted to the full maximized canvas on the first visible frame.
+
+### Changed
+- Updated `Cargo.toml`, `Cargo.lock`, Inno Setup metadata, UI version fallback, documentation, issue template, and GitHub Release workflow for `v0.2.1`.
+
 ## [0.2.0] - 2026-12-21
 
 ### Performance
