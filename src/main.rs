@@ -78,111 +78,137 @@ fn find_current_thread_svagview_hwnd() -> isize {
 }
 
 #[cfg(windows)]
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct WinPoint {
-    x: i32,
-    y: i32,
+thread_local! {
+    static INITIAL_CBT_HOOK: Cell<isize> = const { Cell::new(0) };
+    static CLOAKED_MAIN_HWND: Cell<isize> = const { Cell::new(0) };
 }
 
 #[cfg(windows)]
 #[repr(C)]
-#[derive(Clone, Copy)]
-struct WinRect {
-    left: i32,
-    top: i32,
-    right: i32,
-    bottom: i32,
+struct CreateStructW {
+    _lp_create_params: *mut core::ffi::c_void,
+    _h_instance: isize,
+    _h_menu: isize,
+    hwnd_parent: isize,
+    _cy: i32,
+    _cx: i32,
+    _y: i32,
+    _x: i32,
+    style: i32,
+    _lpsz_name: *const u16,
+    _lpsz_class: *const u16,
+    _dw_ex_style: u32,
 }
 
 #[cfg(windows)]
 #[repr(C)]
-struct MonitorInfo {
-    cb_size: u32,
-    rc_monitor: WinRect,
-    rc_work: WinRect,
-    dw_flags: u32,
+struct CbtCreateWndW {
+    lpcs: *const CreateStructW,
+    _hwnd_insert_after: isize,
 }
 
 #[cfg(windows)]
-#[repr(C)]
-struct WindowPlacement {
-    length: u32,
-    flags: u32,
-    show_cmd: u32,
-    pt_min_position: WinPoint,
-    pt_max_position: WinPoint,
-    rc_normal_position: WinRect,
-}
-
-/// Return `(rc_monitor, rc_work)` for the monitor containing `(x, y)` (falling back to primary).
-#[cfg(windows)]
-fn monitor_bounds_for_point(x: i32, y: i32) -> Option<(WinRect, WinRect)> {
-    const MONITOR_DEFAULTTOPRIMARY: u32 = 1;
+fn set_hwnd_dwm_cloak(hwnd: isize, cloaked: bool) -> bool {
+    const DWMWA_CLOAK: u32 = 13;
+    #[link(name = "dwmapi")]
     unsafe extern "system" {
-        fn MonitorFromPoint(pt: WinPoint, dw_flags: u32) -> isize;
-        fn GetMonitorInfoW(hmonitor: isize, lpmi: *mut MonitorInfo) -> i32;
-    }
-    unsafe {
-        let hmon = MonitorFromPoint(WinPoint { x, y }, MONITOR_DEFAULTTOPRIMARY);
-        if hmon == 0 {
-            return None;
-        }
-        let mut info = MonitorInfo {
-            cb_size: std::mem::size_of::<MonitorInfo>() as u32,
-            rc_monitor: WinRect {
-                left: 0,
-                top: 0,
-                right: 0,
-                bottom: 0,
-            },
-            rc_work: WinRect {
-                left: 0,
-                top: 0,
-                right: 0,
-                bottom: 0,
-            },
-            dw_flags: 0,
-        };
-        if GetMonitorInfoW(hmon, &mut info) != 0 {
-            Some((info.rc_monitor, info.rc_work))
-        } else {
-            None
-        }
-    }
-}
-
-#[cfg(windows)]
-fn show_hwnd_maximized_with_restore_rect(hwnd: isize, normal_rect: Option<WinRect>) {
-    const SW_SHOWMAXIMIZED: u32 = 3;
-    unsafe extern "system" {
-        fn ShowWindow(hwnd: isize, n_cmd_show: i32) -> i32;
-        fn GetWindowPlacement(hwnd: isize, lpwndpl: *mut WindowPlacement) -> i32;
-        fn SetWindowPlacement(hwnd: isize, lpwndpl: *const WindowPlacement) -> i32;
+        fn DwmSetWindowAttribute(
+            hwnd: isize,
+            dw_attribute: u32,
+            pv_attribute: *const core::ffi::c_void,
+            cb_attribute: u32,
+        ) -> i32;
     }
     if hwnd == 0 {
-        return;
+        return false;
     }
-    if let Some(rc) = normal_rect {
-        let mut wp = WindowPlacement {
-            length: std::mem::size_of::<WindowPlacement>() as u32,
-            flags: 0,
-            show_cmd: SW_SHOWMAXIMIZED,
-            pt_min_position: WinPoint { x: -1, y: -1 },
-            pt_max_position: WinPoint { x: -1, y: -1 },
-            rc_normal_position: rc,
-        };
-        unsafe {
-            let _ = GetWindowPlacement(hwnd, &mut wp);
-            wp.show_cmd = SW_SHOWMAXIMIZED;
-            wp.rc_normal_position = rc;
-            if SetWindowPlacement(hwnd, &wp) != 0 {
-                return;
+    let val: i32 = if cloaked { 1 } else { 0 };
+    unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAK,
+            (&val as *const i32).cast(),
+            std::mem::size_of::<i32>() as u32,
+        ) == 0
+    }
+}
+
+/// Install a short-lived current-thread `WH_CBT` hook that DWM-cloaks SvagView's main
+/// window before `winit`'s `CreateWindowExW -> SW_MAXIMIZE -> SW_HIDE -> SW_SHOW`
+/// sequence can paint an intermediate frame or trigger a resize jump.
+#[cfg(windows)]
+fn install_initial_cloak_hook() {
+    const WH_CBT: i32 = 5;
+    const HCBT_MINMAX: i32 = 1;
+    const HCBT_CREATEWND: i32 = 3;
+    const WS_CAPTION: u32 = 0x00C0_0000;
+    const WS_SIZEBOX: u32 = 0x0004_0000;
+    const WS_CHILD: u32 = 0x4000_0000;
+
+    unsafe extern "system" {
+        fn GetCurrentThreadId() -> u32;
+        fn SetWindowsHookExW(
+            id_hook: i32,
+            lpfn: unsafe extern "system" fn(i32, usize, isize) -> isize,
+            hmod: isize,
+            dw_thread_id: u32,
+        ) -> isize;
+        fn CallNextHookEx(hhk: isize, n_code: i32, w_param: usize, l_param: isize) -> isize;
+    }
+
+    unsafe extern "system" fn cbt_proc(n_code: i32, w_param: usize, l_param: isize) -> isize {
+        if n_code == HCBT_CREATEWND && l_param != 0 {
+            let info = unsafe { &*(l_param as *const CbtCreateWndW) };
+            if !info.lpcs.is_null() {
+                let cs = unsafe { &*info.lpcs };
+                let style = cs.style as u32;
+                let is_main_window = cs.hwnd_parent == 0
+                    && (style & WS_CHILD) == 0
+                    && (style & WS_CAPTION) == WS_CAPTION
+                    && (style & WS_SIZEBOX) == WS_SIZEBOX;
+                if is_main_window && CLOAKED_MAIN_HWND.with(|c| c.get()) == 0 {
+                    let hwnd = w_param as isize;
+                    CLOAKED_MAIN_HWND.with(|c| c.set(hwnd));
+                    let _ = set_hwnd_dwm_cloak(hwnd, true);
+                }
+            }
+        } else if n_code == HCBT_MINMAX {
+            let hwnd = w_param as isize;
+            let tracked = CLOAKED_MAIN_HWND.with(|c| c.get());
+            if tracked != 0 && hwnd == tracked {
+                let _ = set_hwnd_dwm_cloak(hwnd, true);
             }
         }
+        let hook = INITIAL_CBT_HOOK.with(|h| h.get());
+        unsafe { CallNextHookEx(hook, n_code, w_param, l_param) }
     }
+
     unsafe {
-        ShowWindow(hwnd, SW_SHOWMAXIMIZED as i32);
+        let tid = GetCurrentThreadId();
+        let hook = SetWindowsHookExW(WH_CBT, cbt_proc, 0, tid);
+        INITIAL_CBT_HOOK.with(|h| h.set(hook));
+    }
+}
+
+#[cfg(windows)]
+fn uncloak_and_remove_hook() {
+    unsafe extern "system" {
+        fn UnhookWindowsHookEx(hhk: isize) -> i32;
+    }
+    let hook = INITIAL_CBT_HOOK.with(|h| h.replace(0));
+    if hook != 0 {
+        unsafe {
+            let _ = UnhookWindowsHookEx(hook);
+        }
+    }
+    let hwnd = CLOAKED_MAIN_HWND.with(|c| c.replace(0));
+    if hwnd != 0 {
+        let _ = set_hwnd_dwm_cloak(hwnd, false);
+    } else {
+        let fallback = find_current_thread_svagview_hwnd();
+        if fallback != 0 {
+            let _ = set_hwnd_dwm_cloak(fallback, false);
+        }
     }
 }
 
@@ -455,115 +481,46 @@ fn main() -> Result<(), slint::PlatformError> {
 
     // Restore persisted windowed size/position before maximized state so OS restore-down
     // returns to the last normal windowed geometry rather than fullscreen/maximized bounds.
-    let saved_size = initial_cfg.restored_window_size();
-    let saved_pos = initial_cfg.restored_window_position();
+    if let Some((w, h)) = initial_cfg.restored_window_size() {
+        window.window().set_size(slint::PhysicalSize::new(w, h));
+    }
+    if let Some((x, y)) = initial_cfg.restored_window_position() {
+        window
+            .window()
+            .set_position(slint::PhysicalPosition::new(x, y));
+    }
     let pending_initial_maximize = Arc::new(AtomicBool::new(false));
+    let pending_initial_fit = Arc::new(AtomicBool::new(false));
     if initial_cfg.window_maximized {
-        #[cfg(not(windows))]
-        {
-            if let Some((w, h)) = saved_size {
-                window.window().set_size(slint::PhysicalSize::new(w, h));
-            }
-            if let Some((x, y)) = saved_pos {
-                window
-                    .window()
-                    .set_position(slint::PhysicalPosition::new(x, y));
-            }
-            window.window().set_maximized(true);
-        }
-
-        // On Windows, calling `set_maximized(true)` before showing triggers winit's
-        // ShowWindow(SW_MAXIMIZE) -> ShowWindow(SW_HIDE) -> ShowWindow(SW_SHOW) flash.
-        // Instead, open directly at the target monitor's work area (no resize jump) and
-        // apply `SetWindowPlacement(SW_SHOWMAXIMIZED)` with `rcNormalPosition` pointing at
-        // the saved windowed rect on the first event-loop turn so Restore Down stays exact.
         #[cfg(windows)]
         {
-            let (anchor_x, anchor_y) = saved_pos.unwrap_or((0, 0));
-            let restore_wp_rect = if let Some((rc_mon, rc_work)) =
-                monitor_bounds_for_point(anchor_x, anchor_y)
-            {
-                // `Window::set_size` sets the inner client area, so subtract the standard
-                // Win32 frame + caption heights so the initial pre-maximize frame stays
-                // inside the monitor work area without extending beneath the taskbar.
-                unsafe extern "system" {
-                    fn AdjustWindowRect(lp_rect: *mut WinRect, dw_style: u32, b_menu: i32) -> i32;
-                }
-                const WS_OVERLAPPEDWINDOW: u32 = 0x00CF_0000;
-                let mut probe = WinRect {
-                    left: 0,
-                    top: 0,
-                    right: 1000,
-                    bottom: 1000,
-                };
-                let (frame_w, frame_h) =
-                    if unsafe { AdjustWindowRect(&mut probe, WS_OVERLAPPEDWINDOW, 0) != 0 } {
-                        (
-                            (probe.right - probe.left - 1000).max(0),
-                            (probe.bottom - probe.top - 1000).max(0),
-                        )
-                    } else {
-                        (16, 39)
-                    };
-                let work_w = (rc_work.right - rc_work.left - frame_w).max(320) as u32;
-                let work_h = (rc_work.bottom - rc_work.top - frame_h).max(240) as u32;
-                window
-                    .window()
-                    .set_size(slint::PhysicalSize::new(work_w, work_h));
-                window
-                    .window()
-                    .set_position(slint::PhysicalPosition::new(rc_work.left, rc_work.top));
-                match (saved_pos, saved_size) {
-                    (Some((nx, ny)), Some((nw, nh))) => {
-                        let off_x = rc_work.left - rc_mon.left;
-                        let off_y = rc_work.top - rc_mon.top;
-                        Some(WinRect {
-                            left: nx - off_x,
-                            top: ny - off_y,
-                            right: nx - off_x + nw as i32,
-                            bottom: ny - off_y + nh as i32,
-                        })
-                    }
-                    _ => None,
-                }
-            } else {
-                if let Some((w, h)) = saved_size {
-                    window.window().set_size(slint::PhysicalSize::new(w, h));
-                }
-                if let Some((x, y)) = saved_pos {
-                    window
-                        .window()
-                        .set_position(slint::PhysicalPosition::new(x, y));
-                }
-                None
-            };
-
+            // Cloak the HWND via DWM before `winit` executes `SW_MAXIMIZE -> SW_HIDE -> SW_SHOW`
+            // so the user never sees an unmaximized frame, resize jump, or phantom window flash.
             pending_initial_maximize.store(true, Ordering::Release);
+            install_initial_cloak_hook();
+            window.window().set_maximized(true);
             let pending_flag = Arc::clone(&pending_initial_maximize);
+            let pending_fit_flag = Arc::clone(&pending_initial_fit);
             let window_weak = window.as_weak();
             let _ = slint::invoke_from_event_loop(move || {
-                let hwnd = find_current_thread_svagview_hwnd();
-                if hwnd != 0 {
-                    show_hwnd_maximized_with_restore_rect(hwnd, restore_wp_rect);
-                    pending_flag.store(false, Ordering::Release);
-                    if let Some(win) = window_weak.upgrade() {
-                        win.window().request_redraw();
+                if let Some(win) = window_weak.upgrade() {
+                    if pending_fit_flag.load(Ordering::Acquire) && win.get_has_document() {
+                        win.invoke_canvas_resized();
                     }
-                } else if let Some(win) = window_weak.upgrade() {
                     pending_flag.store(false, Ordering::Release);
-                    win.window().set_maximized(true);
+                    if win.get_canvas_width() > 50.0 && win.get_canvas_height() > 50.0 {
+                        pending_fit_flag.store(false, Ordering::Release);
+                    }
+                    uncloak_and_remove_hook();
+                    win.window().request_redraw();
+                } else {
+                    pending_flag.store(false, Ordering::Release);
+                    uncloak_and_remove_hook();
                 }
             });
         }
-    } else {
-        if let Some((w, h)) = saved_size {
-            window.window().set_size(slint::PhysicalSize::new(w, h));
-        }
-        if let Some((x, y)) = saved_pos {
-            window
-                .window()
-                .set_position(slint::PhysicalPosition::new(x, y));
-        }
+        #[cfg(not(windows))]
+        window.window().set_maximized(true);
     }
 
     // Initialize crisp window/UI app icon and pre-scaled opening banner (~1.7ms vs ~75ms downscale)
@@ -728,14 +685,14 @@ fn main() -> Result<(), slint::PlatformError> {
     };
 
     // Helper: load file and configure metadata
-    let pending_initial_fit = Rc::new(Cell::new(false));
     let load_file = {
         let window_weak = window.as_weak();
         let engine = Rc::clone(&engine);
         let state = Rc::clone(&state);
         let update_view = update_view.clone();
         let show_toast = show_toast.clone();
-        let pending_initial_fit = Rc::clone(&pending_initial_fit);
+        let pending_initial_fit = Arc::clone(&pending_initial_fit);
+        let pending_initial_maximize = Arc::clone(&pending_initial_maximize);
         let ensure_banner = ensure_banner.clone();
 
         move |path: PathBuf| {
@@ -805,8 +762,9 @@ fn main() -> Result<(), slint::PlatformError> {
                     let canvas_w = win.get_canvas_width();
                     let canvas_h = win.get_canvas_height();
 
-                    if canvas_w > 50.0 && canvas_h > 50.0 {
-                        pending_initial_fit.set(false);
+                    let max_pending = pending_initial_maximize.load(Ordering::Acquire);
+                    if !max_pending && canvas_w > 50.0 && canvas_h > 50.0 {
+                        pending_initial_fit.store(false, Ordering::Release);
                         st.fit_to_window(
                             canvas_w,
                             canvas_h,
@@ -816,8 +774,8 @@ fn main() -> Result<(), slint::PlatformError> {
                         drop(st);
                         update_view();
                     } else {
-                        // Window layout hasn't finalized yet; fit immediately on the first resize.
-                        pending_initial_fit.set(true);
+                        // Window layout or initial maximize hasn't finalized yet; fit on resize.
+                        pending_initial_fit.store(true, Ordering::Release);
                     }
                 }
                 Err(err) => {
@@ -1350,25 +1308,24 @@ fn main() -> Result<(), slint::PlatformError> {
         let config = Rc::clone(&config);
         let engine = Rc::clone(&engine);
         let state = Rc::clone(&state);
-        let pending_initial_fit = Rc::clone(&pending_initial_fit);
+        let pending_initial_fit = Arc::clone(&pending_initial_fit);
         let ensure_banner = ensure_banner.clone();
         let pending_max = Arc::clone(&pending_initial_maximize);
         window.on_canvas_resized(move || {
             let Some(win) = window_weak.upgrade() else {
                 return;
             };
-            capture_window_state(
-                &win,
-                &mut config.borrow_mut(),
-                pending_max.load(Ordering::Acquire),
-            );
+            let max_pending = pending_max.load(Ordering::Acquire);
+            capture_window_state(&win, &mut config.borrow_mut(), max_pending);
             if win.get_has_document() {
-                if pending_initial_fit.get() {
+                if pending_initial_fit.load(Ordering::Acquire) {
                     let cw = win.get_canvas_width();
                     let ch = win.get_canvas_height();
                     if cw > 50.0 && ch > 50.0 {
                         if let Some(doc) = engine.borrow().current_document() {
-                            pending_initial_fit.set(false);
+                            if !max_pending {
+                                pending_initial_fit.store(false, Ordering::Release);
+                            }
                             state.borrow_mut().fit_to_window(
                                 cw,
                                 ch,
@@ -1523,5 +1480,8 @@ fn main() -> Result<(), slint::PlatformError> {
         load_file(p);
     }
 
-    window.run()
+    let res = window.run();
+    #[cfg(windows)]
+    uncloak_and_remove_hook();
+    res
 }
